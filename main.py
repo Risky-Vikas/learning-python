@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -46,12 +47,14 @@ PORT = 8080                        # Railway Public Domain Target Port
 NOVNC_INTERNAL_PORT = 6080         # Internal noVNC WebSocket/HTTP port (do not change)
 NODE_NAME = "Ishaxann-Node"        # Display name on Landing Page & Dashboard
 AUTO_START_CHROME = True           # Auto-boot Ultra-Light Chrome + VNC on container start/restart
-TEXTBOX_ONLY_DEFAULT = True        # Hide IG chat feed & sidebar while sending (zero paint/render lag)
-SPAM_SHIELD_DEFAULT = True         # Drop heavy incoming WS spam frames before React parses them
-SHIELD_MIN_BYTES = 420             # Keep small MQTT ACKs/control frames; drop heavy incoming spam (>420B)
+TEXTBOX_ONLY_DEFAULT = True        # Hide IG chat feed & sidebar while sending (keeps RAM & CPU low)
+SPAM_SHIELD_DEFAULT = False        # OFF by default: keeps IG MQTT send confirmations 100% intact
+SHIELD_MIN_BYTES = 1800            # If manually enabled, only drops massive incoming payloads (>1800B)
 AUTO_SLEEP_VNC_ON_SEND = True      # Auto-sleep x11vnc/noVNC when sending starts (frees CPU & RAM)
-VERIFY_EVERY_N_MSGS = 12           # Zero-Wait pipelined burst for 11/12 msgs, full verify on every 12th
+LEXICAL_PASTE_WAIT_SEC = 0.032     # Clean 32ms sync gap so IG Lexical registers pasted text before Enter
+SEND_CONFIRM_WAIT_SEC = 0.045      # 45ms wait before confirming textbox cleared (real delivery only)
 MAX_CONSECUTIVE_TIMEOUTS = 3       # Auto hard-restart Chrome after 3 consecutive TimeoutErrors/freezes
+MAX_STUCK_SEND_STREAK = 4          # Auto-reload tab if 4 consecutive sends fail to clear the textbox
 RAM_GUARD_PERCENT = 0.78           # Flush only when REAL active RAM hits 78% of container limit (~745 MB)
 RAM_GUARD_FALLBACK_MB = 740        # Fallback threshold if container limit is unlimited
 DOM_GROWTH_FLUSH_DELTA = 4500      # Flush only if DOM grows by +4500 nodes above clean baseline
@@ -152,14 +155,14 @@ ZERO_WIDTH_CHARS = ("\u200b", "\u200c", "\u200d")
 SPAM_MODES = ("custom_list", "emoji_mix", "raw_target")
 
 SPEED_PROFILES = {
-    "Turbo Web": {"delay": 0.04, "burst": 45, "rest": 0.9, "cooldown": 90.0},
-    "Fast Safe": {"delay": 0.25, "burst": 28, "rest": 1.8, "cooldown": 120.0},
+    "Turbo Web": {"delay": 0.08, "burst": 35, "rest": 1.2, "cooldown": 90.0},
+    "Fast Safe": {"delay": 0.28, "burst": 25, "rest": 2.0, "cooldown": 120.0},
     "Stealth 24/7": {"delay": 1.00, "burst": 14, "rest": 5.0, "cooldown": 180.0},
 }
 PROFILE_ORDER = ("Turbo Web", "Fast Safe", "Stealth 24/7")
 RELOAD_EVERY_OPTIONS = (30, 45, 70, 0)
 
-# Safe media-only block: NEVER blocks /api/v1/* endpoints so IG Direct hydrates fast & cleanly
+# Safe media-only block: NEVER blocks /api/v1/* endpoints so IG Direct hydrates & sends cleanly
 LITE_BLOCKED_URLS = [
     "*.mp4*", "*.webm*", "*.m4a*", "*.m3u8*", "*.mp3*", "*.ogg*",
     "*.jpg*", "*.jpeg*", "*.webp*", "*.gif*", "*.heic*", "*.avif*",
@@ -187,6 +190,7 @@ NODE_STATE: dict = {
     "running": False,
     "rdp_mode": True,
     "sent_count": 0,
+    "missed_count": 0,
     "reload_count": 0,
     "chrome_restart_count": 0,
     "shield_dropped": 0,
@@ -206,6 +210,7 @@ RUNTIME = {
     "tg_awaiting": {},
     "rdp_lock": None,
     "vnc_manual_wake_until": 0.0,
+    "recent_send_ts": deque(maxlen=400),  # Rolling 10s real confirmed send timestamps
 }
 
 BROWSER_STATE = {
@@ -226,6 +231,30 @@ def _trim_memory() -> None:
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except Exception:
         pass
+
+
+def _record_confirmed_send() -> None:
+    now = time.monotonic()
+    dq = RUNTIME["recent_send_ts"]
+    dq.append(now)
+    cutoff = now - 10.0
+    while dq and dq[0] < cutoff:
+        dq.popleft()
+
+
+def get_live_speed_mps() -> float:
+    """Real-time confirmed messages/sec over the last 10 seconds (never fake/inflated)."""
+    if not NODE_STATE["running"]:
+        return 0.0
+    now = time.monotonic()
+    dq = RUNTIME["recent_send_ts"]
+    cutoff = now - 10.0
+    while dq and dq[0] < cutoff:
+        dq.popleft()
+    if not dq:
+        return 0.0
+    elapsed = min(10.0, max(1.0, now - NODE_STATE.get("start_ts", now)))
+    return round(len(dq) / elapsed, 2)
 
 
 def _is_tcp_open(host: str, port: int, timeout: float = 0.4) -> bool:
@@ -379,6 +408,7 @@ def _apply_loaded_dict(saved: dict) -> None:
     if mode not in SPAM_MODES:
         mode = "custom_list"
 
+    # Force spam_shield back to safe default (False) on v19.8 upgrade so v19.7 saved state doesn't keep it stuck ON
     NODE_STATE.update(
         {
             "gc_link": saved.get("gc_link", "Current Tab"),
@@ -390,7 +420,7 @@ def _apply_loaded_dict(saved: dict) -> None:
             "reload_every": reload_every,
             "lite_media_block": bool(saved.get("lite_media_block", True)),
             "textbox_only_mode": bool(saved.get("textbox_only_mode", TEXTBOX_ONLY_DEFAULT)),
-            "spam_shield": bool(saved.get("spam_shield", SPAM_SHIELD_DEFAULT)),
+            "spam_shield": SPAM_SHIELD_DEFAULT,
             "running": bool(saved.get("running", False)),
             "rdp_mode": bool(saved.get("rdp_mode", AUTO_START_CHROME)),
             "sent_count": int(saved.get("sent_count", 0) or 0),
@@ -658,7 +688,7 @@ def _start_chromium_stack(
     return core_procs, vnc_procs
 
 
-# ==================== INCOMING WEBSOCKET SPAM SHIELD (PRE-REACT MQTT FILTER) ====================
+# ==================== OPTIONAL WS SPAM SHIELD (OFF BY DEFAULT FOR MAX DELIVERY) ====================
 JS_WS_SPAM_SHIELD_PRELOAD = f"""
 (() => {{
   if (window.__ixWsShieldInstalled) return;
@@ -671,7 +701,6 @@ JS_WS_SPAM_SHIELD_PRELOAD = f"""
   if (!OrigWS) return;
   const origSend = OrigWS.prototype.send;
 
-  // Parses MQTT v3.1.1 PUBLISH packet to decide whether to drop heavy incoming spam & send QoS-1 PUBACK
   function shouldDropMqttFrame(ws, data) {{
     if (!window.__ixShieldActive) return false;
     if (!(data instanceof ArrayBuffer)) return false;
@@ -681,41 +710,31 @@ JS_WS_SPAM_SHIELD_PRELOAD = f"""
     const u8 = new Uint8Array(data);
     const b0 = u8[0];
     const pktType = (b0 >> 4) & 0x0f;
-    // Only filter MQTT PUBLISH (3). Always let CONNACK(2), PUBACK(4), SUBACK(9), PINGRESP(13) pass!
     if (pktType !== 3) return false;
 
     const qos = (b0 >> 1) & 0x03;
-
-    // Decode MQTT variable-length remaining length (1..4 bytes)
     let pos = 1;
     for (let i = 0; i < 4; i++) {{
       if (pos >= len) return false;
       const b = u8[pos++];
       if ((b & 0x80) === 0) break;
     }}
-
     if (pos + 2 > len) return false;
     const topicLen = (u8[pos] << 8) | u8[pos + 1];
     pos += 2;
     if (pos + topicLen > len) return false;
 
-    // If QoS 1, immediately send a 4-byte MQTT PUBACK so Instagram's broker doesn't stall or resend
     if (qos === 1 && pos + 2 <= len && ws.readyState === 1) {{
-      const pidHi = u8[pos];
-      const pidLo = u8[pos + 1];
       try {{
-        origSend.call(ws, new Uint8Array([0x40, 0x02, pidHi, pidLo]));
+        origSend.call(ws, new Uint8Array([0x40, 0x02, u8[pos], u8[pos + 1]]));
       }} catch (e) {{}}
     }}
-
     window.__ixShieldDropped = (window.__ixShieldDropped || 0) + 1;
     return true;
   }}
 
   function wrapChatSocket(ws, urlStr) {{
-    const isChatWs = /edge-chat|chat\\.instagram|mqtt|direct/i.test(urlStr || "");
-    if (!isChatWs) return ws;
-
+    if (!/edge-chat|chat\\.instagram|mqtt|direct/i.test(urlStr || "")) return ws;
     const origAdd = ws.addEventListener.bind(ws);
     const origRemove = ws.removeEventListener.bind(ws);
     const listenerMap = new WeakMap();
@@ -740,31 +759,6 @@ JS_WS_SPAM_SHIELD_PRELOAD = f"""
       }}
       return origRemove(type, listener, options);
     }};
-
-    let userOnMessage = null;
-    try {{
-      const desc = Object.getOwnPropertyDescriptor(OrigWS.prototype, "onmessage");
-      if (desc && desc.set) {{
-        Object.defineProperty(ws, "onmessage", {{
-          configurable: true,
-          get() {{ return userOnMessage; }},
-          set(fn) {{
-            userOnMessage = fn;
-            if (typeof fn === "function") {{
-              desc.set.call(ws, function(ev) {{
-                try {{
-                  if (shouldDropMqttFrame(ws, ev && ev.data)) return;
-                }} catch (e) {{}}
-                return fn.call(this, ev);
-              }});
-            }} else {{
-              desc.set.call(ws, fn);
-            }}
-          }}
-        }});
-      }}
-    }} catch (e) {{}}
-
     return ws;
   }}
 
@@ -856,7 +850,6 @@ class CDPPageController:
         return await self._wait_for_id(cid, method, timeout=timeout)
 
     async def send_pipelined(self, commands: list[tuple[str, dict]], timeout: float = 7.0) -> dict:
-        """Flushes multiple CDP commands back-to-back in a single RTT burst."""
         last_id = 0
         for method, params in commands:
             self._req_id += 1
@@ -939,31 +932,15 @@ class CDPPageController:
             ]
         )
 
-    async def paste_and_send_fast_burst(self, text: str) -> None:
-        """
-        Zero-Wait 1-RTT burst: fires pre-compiled paste JS + Enter keystroke in ONE pipelined batch.
-        Cuts CDP latency ~3x compared to sequential paste -> sleep -> check -> enter.
-        """
-        expr = f"window.__ixPaste ? window.__ixPaste({json.dumps(text, ensure_ascii=False)}) : -1"
-        key_params = {
-            "key": "Enter",
-            "code": "Enter",
-            "windowsVirtualKeyCode": 13,
-            "nativeVirtualKeyCode": 13,
-            "text": "\r",
-            "unmodifiedText": "\r",
-        }
+    async def clear_focused_textbox(self) -> None:
+        """Select-all + Backspace via CDP so stacked text (>1000 chars) can NEVER jam the Lexical box."""
         await self.send_pipelined(
             [
-                ("Runtime.evaluate", {"expression": expr, "returnByValue": False, "awaitPromise": False}),
-                ("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key_params}),
-                ("Input.dispatchKeyEvent", {"type": "char", **key_params}),
-                (
-                    "Input.dispatchKeyEvent",
-                    {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
-                ),
-            ],
-            timeout=6.0,
+                ("Input.dispatchKeyEvent", {"type": "rawKeyDown", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65}),
+                ("Input.dispatchKeyEvent", {"type": "keyUp", "modifiers": 2, "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65}),
+                ("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
+                ("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}),
+            ]
         )
 
     async def insert_text(self, text: str) -> None:
@@ -974,7 +951,7 @@ class CDPPageController:
         return base64.b64decode(res["data"])
 
 
-# ==================== ZERO-PAINT TEXTBOX-ONLY + PRE-COMPILED FAST HELPERS ====================
+# ==================== ZERO-PAINT TEXTBOX-ONLY + VERIFIED LEXICAL HELPERS ====================
 JS_RESTORE_PAGE = r"""
 (() => {
   window.__ixShieldActive = false;
@@ -1000,7 +977,8 @@ def _js_inspect_page(textbox_only: bool) -> str:
 
   if (!window.__ixHelpersReady) {{
     window.__ixHelpersReady = true;
-    window.__ixPaste = function(text) {{
+
+    window.__ixGetBox = function() {{
       let el = window.__igBox;
       if (!el || !el.isConnected) {{
         el = document.querySelector('div[role="textbox"][contenteditable="true"]')
@@ -1008,6 +986,17 @@ def _js_inspect_page(textbox_only: bool) -> str:
           || document.querySelector('[data-lexical-editor="true"][contenteditable="true"]');
         window.__igBox = el;
       }}
+      return el;
+    }};
+
+    window.__ixBoxLen = function() {{
+      const el = window.__ixGetBox();
+      if (!el) return -1;
+      return (el.innerText || el.textContent || "").trim().length;
+    }};
+
+    window.__ixPaste = function(text) {{
+      const el = window.__ixGetBox();
       if (!el) return -1;
       el.focus();
       try {{
@@ -1023,8 +1012,9 @@ def _js_inspect_page(textbox_only: bool) -> str:
     }};
 
     window.__ixCheckSend = function() {{
-      const el = window.__igBox || document.querySelector('div[role="textbox"][contenteditable="true"]');
-      const rem = el ? (el.innerText || el.textContent || "").trim().length : 0;
+      const el = window.__ixGetBox();
+      if (!el) return -1;
+      const rem = (el.innerText || el.textContent || "").trim().length;
       if (rem === 0) return 0;
       const btns = document.querySelectorAll('div[role="button"], button');
       for (let i = 0; i < btns.length; i++) {{
@@ -1225,7 +1215,8 @@ def _js_call_paste(text: str) -> str:
     return f"window.__ixPaste ? window.__ixPaste({json.dumps(text, ensure_ascii=False)}) : -1"
 
 
-JS_CALL_CHECK_SEND = "window.__ixCheckSend ? window.__ixCheckSend() : 0"
+JS_CALL_CHECK_SEND = "window.__ixCheckSend ? window.__ixCheckSend() : -1"
+JS_CALL_BOX_LEN = "window.__ixBoxLen ? window.__ixBoxLen() : -1"
 
 
 async def wait_for_textbox_ready(
@@ -1320,6 +1311,10 @@ def build_next_spam_message(
         formatted = line_item.replace("{target}", clean_target).strip()
         msg = f"{formatted} {emoji_1}{emoji_2}".strip()
 
+    # Safety clamp under Instagram's 1000-char DM limit so Enter never refuses to send
+    if len(msg) > 960:
+        msg = msg[:960].rstrip()
+
     return apply_anti_hash_entropy(msg), emoji_1
 
 
@@ -1368,7 +1363,7 @@ async def action_start_rdp(notify_tg: bool = False, with_vnc: bool = True) -> di
             BROWSER_STATE["booting"] = False
             if notify_tg:
                 await _notify_tg(
-                    f"<b>Combat-Ready Chrome (v19.7) LIVE!</b>\n"
+                    f"<b>Verified Fast Chrome (v19.8) LIVE!</b>\n"
                     f"<b>VNC Path:</b> <code>/vnc.html?resize=scale</code>\n"
                     f"<b>VNC Pass:</b> <code>{html.escape(VNC_PASS)}</code>"
                 )
@@ -1518,11 +1513,13 @@ async def action_start_sender() -> dict:
     NODE_STATE["running"] = True
     NODE_STATE["last_error"] = None
     NODE_STATE["sent_count"] = 0
+    NODE_STATE["missed_count"] = 0
     NODE_STATE["reload_count"] = 0
     NODE_STATE["error_count"] = 0
     NODE_STATE["shield_dropped"] = 0
     NODE_STATE["step_counter"] = 0
     NODE_STATE["start_ts"] = time.monotonic()
+    RUNTIME["recent_send_ts"].clear()
     RUNTIME["vnc_manual_wake_until"] = 0.0
     save_state_to_disk()
 
@@ -1532,6 +1529,7 @@ async def action_start_sender() -> dict:
 
 async def action_stop_sender() -> dict:
     NODE_STATE["running"] = False
+    RUNTIME["recent_send_ts"].clear()
     save_state_to_disk()
     task = RUNTIME.get("worker_task")
     RUNTIME["worker_task"] = None
@@ -1546,7 +1544,7 @@ async def action_stop_sender() -> dict:
     return {"ok": True, "message": "Sender stopped"}
 
 
-# ==================== v19.7 SPAM-SHIELD + ZERO-WAIT FAST BURST WORKER ====================
+# ==================== v19.8 VERIFIED-DELIVERY + ANTI-JAM WORKER ====================
 async def cdp_web_sender_worker() -> None:
     last_emoji = None
     burst_count = 0
@@ -1591,16 +1589,18 @@ async def cdp_web_sender_worker() -> None:
                         except Exception:
                             pass
 
-                        # Register Incoming WebSocket Spam Shield for all future navigations/reloads
-                        await cdp.install_ws_shield_on_new_doc()
+                        # Always keep WS Shield OFF unless explicitly toggled ON
+                        await cdp.set_ws_shield_active(False)
+                        if NODE_STATE.get("spam_shield", False):
+                            await cdp.install_ws_shield_on_new_doc()
 
-                        # Always start with network unblocked so page hydrates fast & cleanly
+                        # Start with network unblocked so page hydrates cleanly
                         await cdp.set_lite_network(False)
                         lite_enabled = False
                         shield_armed = False
-                        shield_reload_done = False
                         baseline_dom = 0
                         no_textbox_streak = 0
+                        stuck_send_streak = 0
                         current_reload_limit = compute_staggered_reload_limit(int(NODE_STATE.get("reload_every", 70)))
                         last_cfg_reload = int(NODE_STATE.get("reload_every", 70))
 
@@ -1626,7 +1626,6 @@ async def cdp_web_sender_worker() -> None:
 
                         cached_box = None
                         inspect_countdown = 0
-                        fast_streak = 0
 
                         while NODE_STATE["running"]:
                             prof = SPEED_PROFILES.get(
@@ -1634,14 +1633,14 @@ async def cdp_web_sender_worker() -> None:
                                 SPEED_PROFILES["Fast Safe"],
                             )
                             want_tb_only = bool(NODE_STATE.get("textbox_only_mode", True))
-                            want_shield = bool(NODE_STATE.get("spam_shield", True))
+                            want_shield = bool(NODE_STATE.get("spam_shield", False))
 
                             cfg_reload = int(NODE_STATE.get("reload_every", 70))
                             if cfg_reload != last_cfg_reload:
                                 last_cfg_reload = cfg_reload
                                 current_reload_limit = compute_staggered_reload_limit(cfg_reload)
 
-                            # 1. Staggered preventive reload (desyncs nodes so GC has zero silent gap)
+                            # 1. Staggered preventive reload
                             flush_reason = None
                             if current_reload_limit > 0 and msgs_since_reload >= current_reload_limit:
                                 flush_reason = f"Staggered flush ({current_reload_limit} msgs)..."
@@ -1652,7 +1651,7 @@ async def cdp_web_sender_worker() -> None:
                                 if high_ram:
                                     flush_reason = f"RAM Guard flush ({ram_msg})..."
 
-                            # 3. Relative DOM Flood Guard (fires only if +4500 nodes appear above baseline)
+                            # 3. Relative DOM Flood Guard
                             dom_limit = max(7500, baseline_dom + DOM_GROWTH_FLUSH_DELTA)
                             if (
                                 not flush_reason
@@ -1662,11 +1661,16 @@ async def cdp_web_sender_worker() -> None:
                             ):
                                 flush_reason = f"Anti-Flood DOM flush ({NODE_STATE['dom_nodes']} nodes)..."
 
+                            # 4. Stuck-Send Guard (if textbox refuses to send 4x in a row)
+                            if not flush_reason and stuck_send_streak >= MAX_STUCK_SEND_STREAK:
+                                stuck_send_streak = 0
+                                flush_reason = "Textbox stuck — reloading GC cleanly..."
+
                             if flush_reason:
                                 shield_total_offset = NODE_STATE.get("shield_dropped", 0)
                                 msgs_since_reload = 0
                                 burst_count = 0
-                                fast_streak = 0
+                                stuck_send_streak = 0
                                 cached_box = None
                                 inspect_countdown = 0
                                 baseline_dom = 0
@@ -1804,17 +1808,6 @@ async def cdp_web_sender_worker() -> None:
                                         await asyncio.sleep(1.5)
                                     continue
 
-                                # If WS Spam Shield isn't hooked yet (tab was opened before worker attached),
-                                # do ONE quick cached reload so addScriptToEvaluateOnNewDocument wraps WebSocket cleanly.
-                                if want_shield and not info.get("shield_installed") and not shield_reload_done:
-                                    shield_reload_done = True
-                                    NODE_STATE["last_error"] = "Arming Incoming WS Spam Shield..."
-                                    await cdp.reload(ignore_cache=False)
-                                    await wait_for_textbox_ready(cdp, textbox_only=want_tb_only, timeout_sec=16.0)
-                                    NODE_STATE["last_error"] = None
-                                    cached_box = None
-                                    continue
-
                                 # Textbox is live & ready!
                                 no_textbox_streak = 0
                                 if baseline_dom == 0 and dom_now > 0:
@@ -1825,7 +1818,6 @@ async def cdp_web_sender_worker() -> None:
                                     await cdp.set_lite_network(want_lite)
                                     lite_enabled = want_lite
 
-                                # Arm/Disarm Incoming WebSocket Spam Shield once chat is hydrated
                                 if want_shield != shield_armed:
                                     await cdp.set_ws_shield_active(want_shield)
                                     shield_armed = want_shield
@@ -1839,8 +1831,18 @@ async def cdp_web_sender_worker() -> None:
 
                                 cached_box = (float(info["x"]), float(info["y"]))
                                 await cdp.click_point(cached_box[0], cached_box[1])
-                                inspect_countdown = 24
-                                fast_streak = 0
+                                inspect_countdown = 20
+
+                            # Anti-Stacking Guard: if textbox still has leftover text from a prior miss, clear it first!
+                            pre_len = await cdp.evaluate(JS_CALL_BOX_LEN, timeout=4.5)
+                            if pre_len is None or pre_len == -1:
+                                cached_box = None
+                                inspect_countdown = 0
+                                continue
+                            if pre_len > 0:
+                                await cdp.click_point(cached_box[0], cached_box[1])
+                                await cdp.clear_focused_textbox()
+                                await asyncio.sleep(0.025)
 
                             step = NODE_STATE["step_counter"]
                             NODE_STATE["step_counter"] += 1
@@ -1852,41 +1854,62 @@ async def cdp_web_sender_worker() -> None:
                                 last_emoji=last_emoji,
                             )
 
-                            # Zero-Wait Fast Burst for 11 out of 12 messages (1 single pipelined CDP RTT!)
-                            # Full verified send on the first msg and every VERIFY_EVERY_N_MSGS to guarantee delivery.
-                            if fast_streak > 0 and (fast_streak % VERIFY_EVERY_N_MSGS) != 0:
-                                await cdp.paste_and_send_fast_burst(payload_text)
-                            else:
-                                pasted_len = await cdp.evaluate(_js_call_paste(payload_text), timeout=5.5)
-                                if pasted_len is None or pasted_len == -1:
-                                    cached_box = None
-                                    inspect_countdown = 0
-                                    fast_streak = 0
-                                    continue
+                            # 1. Paste text into Lexical textbox & verify it actually entered
+                            pasted_len = await cdp.evaluate(_js_call_paste(payload_text), timeout=5.5)
+                            if pasted_len is None or pasted_len == -1:
+                                cached_box = None
+                                inspect_countdown = 0
+                                continue
 
-                                if pasted_len == 0:
-                                    await cdp.click_point(cached_box[0], cached_box[1])
-                                    await cdp.insert_text(payload_text)
-                                    await asyncio.sleep(0.015)
+                            if pasted_len == 0:
+                                # Fallback: focus click + native CDP Input.insertText
+                                await cdp.click_point(cached_box[0], cached_box[1])
+                                await cdp.insert_text(payload_text)
 
-                                await cdp.press_enter()
-                                await asyncio.sleep(0.025)
+                            # 2. Clean 32ms sync gap so IG Lexical commits state before Enter
+                            await asyncio.sleep(LEXICAL_PASTE_WAIT_SEC)
 
-                                chk = await cdp.evaluate(JS_CALL_CHECK_SEND, timeout=5.5)
+                            # 3. Press Enter (single pipelined burst)
+                            await cdp.press_enter()
+                            await asyncio.sleep(SEND_CONFIRM_WAIT_SEC)
+
+                            # 4. Verify textbox ACTUALLY cleared (real delivery check!)
+                            chk = await cdp.evaluate(JS_CALL_CHECK_SEND, timeout=5.5)
+                            delivered = (chk == 0)
+
+                            if not delivered:
                                 if isinstance(chk, list) and len(chk) == 2:
+                                    # Click the visible Instagram "Send" button
                                     await cdp.click_point(float(chk[0]), float(chk[1]))
-                                    await asyncio.sleep(0.025)
-                                elif chk == 1:
+                                else:
+                                    # Retry Enter once
                                     await cdp.press_enter()
-                                    await asyncio.sleep(0.025)
+                                await asyncio.sleep(0.06)
+                                chk2 = await cdp.evaluate(JS_CALL_CHECK_SEND, timeout=5.5)
+                                delivered = (chk2 == 0)
 
-                            NODE_STATE["sent_count"] += 1
-                            burst_count += 1
-                            msgs_since_reload += 1
-                            inspect_countdown -= 1
-                            fast_streak += 1
-                            consecutive_timeouts = 0
-                            NODE_STATE["last_error"] = None
+                            if delivered:
+                                NODE_STATE["sent_count"] += 1
+                                _record_confirmed_send()
+                                burst_count += 1
+                                msgs_since_reload += 1
+                                inspect_countdown -= 1
+                                stuck_send_streak = 0
+                                consecutive_timeouts = 0
+                                NODE_STATE["last_error"] = None
+                            else:
+                                # Delivery failed: clear jammed text cleanly so next msg doesn't stack >1000 chars
+                                NODE_STATE["missed_count"] += 1
+                                stuck_send_streak += 1
+                                NODE_STATE["last_error"] = (
+                                    f"Send unconfirmed ({stuck_send_streak}/{MAX_STUCK_SEND_STREAK}), clearing box..."
+                                )
+                                await cdp.click_point(cached_box[0], cached_box[1])
+                                await cdp.clear_focused_textbox()
+                                cached_box = None
+                                inspect_countdown = 0
+                                await asyncio.sleep(0.15)
+                                continue
 
                             if msgs_since_reload % 20 == 0:
                                 await cdp.force_v8_gc()
@@ -1896,7 +1919,7 @@ async def cdp_web_sender_worker() -> None:
                                 _trim_memory()
 
                             jitter = prof["delay"] * random.uniform(0.85, 1.15)
-                            await asyncio.sleep(max(0.02, jitter))
+                            await asyncio.sleep(max(0.03, jitter))
 
                         if shield_armed:
                             await cdp.set_ws_shield_active(False)
@@ -1976,14 +1999,10 @@ async def cors_middleware(request: web.Request, handler):
 
 
 async def build_status_dict() -> dict:
-    speed_mps = 0.0
-    if NODE_STATE["running"] and NODE_STATE.get("start_ts", 0.0) > 0:
-        elapsed = max(0.5, time.monotonic() - NODE_STATE["start_ts"])
-        speed_mps = round(NODE_STATE["sent_count"] / elapsed, 2)
     live_tab = await get_live_browser_url()
     return {
         "ok": True,
-        "version": "19.7",
+        "version": "19.8",
         "node_name": NODE_NAME,
         "running": bool(NODE_STATE["running"]),
         "browser_active": bool(BROWSER_STATE["active"]),
@@ -2000,11 +2019,12 @@ async def build_status_dict() -> dict:
         "spam_shield": bool(NODE_STATE["spam_shield"]),
         "shield_dropped": int(NODE_STATE.get("shield_dropped", 0)),
         "sent_count": int(NODE_STATE["sent_count"]),
+        "missed_count": int(NODE_STATE.get("missed_count", 0)),
         "reload_count": int(NODE_STATE["reload_count"]),
         "chrome_restart_count": int(NODE_STATE["chrome_restart_count"]),
         "dom_nodes": int(NODE_STATE.get("dom_nodes", 0)),
         "error_count": int(NODE_STATE["error_count"]),
-        "speed_mps": speed_mps,
+        "speed_mps": get_live_speed_mps(),
         "ram": get_container_ram_str(),
         "active_tab": live_tab,
         "last_error": NODE_STATE.get("last_error"),
@@ -2014,7 +2034,7 @@ async def build_status_dict() -> dict:
 
 async def web_home(request: web.Request) -> web.Response:
     if "application/json" in request.headers.get("Accept", ""):
-        return web.json_response({"ok": True, "version": "19.7", "node_name": NODE_NAME})
+        return web.json_response({"ok": True, "version": "19.8", "node_name": NODE_NAME})
 
     if BROWSER_STATE["booting"]:
         chrome_lbl = "BOOTING..."
@@ -2027,14 +2047,14 @@ async def web_home(request: web.Request) -> web.Response:
         chrome_color = "#ff2a4b"
 
     engine_lbl = "RUNNING" if NODE_STATE["running"] else "STOPPED"
-    shield_lbl = f"ON ({NODE_STATE.get('shield_dropped', 0)} blocked)" if NODE_STATE.get("spam_shield", True) else "OFF"
     ram = html.escape(get_container_ram_str())
+    spd = f"{get_live_speed_mps():.2f} msg/s"
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{html.escape(NODE_NAME)} — v19.7</title>
+<title>{html.escape(NODE_NAME)} — v19.8</title>
 <style>
   body{{margin:0;background:#08080c;color:#f3f4f8;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}}
   .card{{max-width:420px;width:100%;background:#111118;border:1px solid #262636;border-radius:16px;padding:22px;text-align:center}}
@@ -2051,14 +2071,14 @@ async def web_home(request: web.Request) -> web.Response:
 <body>
   <div class="card">
     <h1>{html.escape(NODE_NAME)}</h1>
-    <div class="sub">v19.7 Spam-Shield + Zero-Wait Burst Engine — Online</div>
+    <div class="sub">v19.8 Verified-Delivery Engine — Online</div>
     <div class="grid">
       <div class="box"><span>Chrome</span><b style="color:{chrome_color}">{chrome_lbl}</b></div>
       <div class="box"><span>Sender</span><b>{engine_lbl}</b></div>
-      <div class="box"><span>Sent</span><b>{NODE_STATE['sent_count']}</b></div>
+      <div class="box"><span>Verified Sent</span><b>{NODE_STATE['sent_count']}</b></div>
+      <div class="box"><span>Live Speed</span><b style="color:#16db65">{spd}</b></div>
       <div class="box"><span>RAM (Active)</span><b>{ram}</b></div>
-      <div class="box"><span>WS Spam Shield</span><b style="color:#16db65">{shield_lbl}</b></div>
-      <div class="box"><span>DOM / Restarts</span><b>{NODE_STATE.get('dom_nodes', 0)} / {NODE_STATE['chrome_restart_count']}</b></div>
+      <div class="box"><span>Rel / Missed</span><b>{NODE_STATE['reload_count']} / {NODE_STATE.get('missed_count', 0)}</b></div>
     </div>
     <a class="btn" href="/vnc.html?resize=scale&wake=1">Open Chrome VNC</a>
     <a class="btn sec" href="/api/health">API Health (JSON)</a>
@@ -2072,14 +2092,15 @@ async def api_health(request: web.Request) -> web.Response:
     return web.json_response(
         {
             "ok": True,
-            "version": "19.7",
+            "version": "19.8",
             "node_name": NODE_NAME,
             "browser_active": bool(BROWSER_STATE["active"]),
             "browser_booting": bool(BROWSER_STATE["booting"]),
             "vnc_active": bool(BROWSER_STATE["vnc_active"]),
             "textbox_only_mode": bool(NODE_STATE["textbox_only_mode"]),
             "spam_shield": bool(NODE_STATE["spam_shield"]),
-            "shield_dropped": int(NODE_STATE.get("shield_dropped", 0)),
+            "sent_count": int(NODE_STATE["sent_count"]),
+            "speed_mps": get_live_speed_mps(),
             "dom_nodes": int(NODE_STATE.get("dom_nodes", 0)),
             "chrome_restart_count": int(NODE_STATE["chrome_restart_count"]),
         }
@@ -2174,11 +2195,13 @@ async def api_action(request: web.Request) -> web.Response:
         res = await action_reload_tab()
     elif act == "reset_stats":
         NODE_STATE["sent_count"] = 0
+        NODE_STATE["missed_count"] = 0
         NODE_STATE["error_count"] = 0
         NODE_STATE["reload_count"] = 0
         NODE_STATE["chrome_restart_count"] = 0
         NODE_STATE["shield_dropped"] = 0
         NODE_STATE["start_ts"] = time.monotonic()
+        RUNTIME["recent_send_ts"].clear()
         save_state_to_disk()
         res = {"ok": True}
     else:
@@ -2430,7 +2453,7 @@ if HAS_TELEGRAM:
         reload_every = int(NODE_STATE.get("reload_every", 70))
         reload_label = f"{reload_every} msgs" if reload_every > 0 else "OFF"
         lite_label = "ON" if NODE_STATE.get("lite_media_block", True) else "OFF"
-        shield_label = "ON" if NODE_STATE.get("spam_shield", True) else "OFF"
+        tb_label = "ON" if NODE_STATE.get("textbox_only_mode", True) else "OFF"
 
         toggle_button = (
             InlineKeyboardButton("Stop Engine", callback_data="stop_task")
@@ -2468,7 +2491,7 @@ if HAS_TELEGRAM:
                     InlineKeyboardButton(f"Auto-Reload: {reload_label}", callback_data="cycle_reload"),
                 ],
                 [
-                    InlineKeyboardButton(f"WS Shield: {shield_label}", callback_data="toggle_shield"),
+                    InlineKeyboardButton(f"Textbox-Only: {tb_label}", callback_data="toggle_tb_only"),
                     InlineKeyboardButton(f"Lite Media: {lite_label}", callback_data="toggle_lite"),
                 ],
                 [
@@ -2479,7 +2502,7 @@ if HAS_TELEGRAM:
         )
 
     def format_panel_text(live_tab: str = "") -> str:
-        status_text = "RUNNING (Spam-Shield Burst)" if NODE_STATE["running"] else "STOPPED"
+        status_text = "RUNNING (Verified Fast)" if NODE_STATE["running"] else "STOPPED"
         if BROWSER_STATE["booting"]:
             browser_text = "BOOTING..."
         elif BROWSER_STATE["active"]:
@@ -2494,15 +2517,12 @@ if HAS_TELEGRAM:
 
         reload_every = int(NODE_STATE.get("reload_every", 70))
         reload_txt = f"~{reload_every} msgs (staggered)" if reload_every > 0 else "Crash-Only"
-        speed_str = "0.00 msg/s"
-        if NODE_STATE["running"] and NODE_STATE.get("start_ts", 0.0) > 0:
-            elapsed = max(0.5, time.monotonic() - NODE_STATE["start_ts"])
-            speed_str = f"{NODE_STATE['sent_count'] / elapsed:.2f} msg/s"
+        speed_str = f"{get_live_speed_mps():.2f} msg/s"
 
         stats = (
-            f"<b>Sent:</b> <code>{NODE_STATE['sent_count']}</code> | "
-            f"<b>Shield Blocked:</b> <code>{NODE_STATE.get('shield_dropped', 0)}</code>\n"
-            f"<b>Speed:</b> <code>{speed_str}</code> | "
+            f"<b>Verified Sent:</b> <code>{NODE_STATE['sent_count']}</code> | "
+            f"<b>Missed:</b> <code>{NODE_STATE.get('missed_count', 0)}</code>\n"
+            f"<b>Live Speed:</b> <code>{speed_str}</code> | "
             f"<b>RAM:</b> <code>{html.escape(get_container_ram_str())}</code> | "
             f"<b>Rel:</b> <code>{NODE_STATE['reload_count']}</code>"
         )
@@ -2512,7 +2532,7 @@ if HAS_TELEGRAM:
             stats += f"\n<b>Note:</b> <code>{html.escape(str(NODE_STATE['last_error']))}</code>"
 
         return (
-            f"<b>Ishaxann Node Panel (v19.7 — {html.escape(NODE_NAME)})</b>\n\n"
+            f"<b>Ishaxann Node Panel (v19.8 — {html.escape(NODE_NAME)})</b>\n\n"
             f"<b>Engine:</b> <code>{status_text}</code> | <b>Browser:</b> <code>{browser_text}</code>\n"
             f"<b>Pack:</b> <code>{html.escape(NODE_STATE['message_pack'])}</code> | "
             f"<b>Mode:</b> <code>{html.escape(NODE_STATE['spam_mode'])}</code>\n"
@@ -2521,7 +2541,7 @@ if HAS_TELEGRAM:
             f"<b>GC:</b> <code>{html.escape(gc_display)}</code>\n"
             f"<b>Target:</b> <code>{html.escape(NODE_STATE['target'])}</code>\n"
             f"{stats}\n\n"
-            "<i>Incoming WS Spam Shield + Zero-Wait 1-RTT Burst + Staggered Reload.</i>"
+            "<i>Verified Real Delivery + Anti-Jam Textbox Clear + Rolling Live Speed.</i>"
         )
 
     async def safe_edit_panel(query) -> None:
@@ -2565,7 +2585,7 @@ if HAS_TELEGRAM:
 
         act = query.data
         if act == "start_rdp":
-            await query.answer("Launching Combat-Ready Chrome RDP...")
+            await query.answer("Launching Verified Fast Chrome RDP...")
             asyncio.create_task(action_start_rdp(notify_tg=True))
             await asyncio.sleep(0.3)
             await safe_edit_panel(query)
@@ -2628,10 +2648,12 @@ if HAS_TELEGRAM:
             save_state_to_disk()
             await query.answer(f"Auto-Reload: {NODE_STATE['reload_every']}")
             await safe_edit_panel(query)
-        elif act == "toggle_shield":
-            NODE_STATE["spam_shield"] = not NODE_STATE["spam_shield"]
+        elif act == "toggle_tb_only":
+            NODE_STATE["textbox_only_mode"] = not NODE_STATE["textbox_only_mode"]
             save_state_to_disk()
-            await query.answer(f"WS Spam Shield: {'ON' if NODE_STATE['spam_shield'] else 'OFF'}")
+            if not NODE_STATE["textbox_only_mode"]:
+                await _restore_browser_ui_on_stop()
+            await query.answer(f"Textbox-Only: {'ON' if NODE_STATE['textbox_only_mode'] else 'OFF'}")
             await safe_edit_panel(query)
         elif act == "toggle_lite":
             NODE_STATE["lite_media_block"] = not NODE_STATE["lite_media_block"]
@@ -2708,7 +2730,7 @@ async def _boot_background_services() -> None:
         await action_start_rdp(notify_tg=False, with_vnc=True)
         await wait_for_cdp_ready(20.0)
     if NODE_STATE.get("running") and NODE_STATE.get("target") != "Not Set":
-        logger.info("[AUTO] Resuming v19.7 Spam-Shield Burst CDP Sender...")
+        logger.info("[AUTO] Resuming v19.8 Verified-Delivery CDP Sender...")
         NODE_STATE["start_ts"] = time.monotonic()
         RUNTIME["worker_task"] = asyncio.create_task(cdp_web_sender_worker())
 
@@ -2784,7 +2806,7 @@ async def run_node() -> None:
 
 
 def main() -> None:
-    logger.info("Starting v19.7 Spam-Shield + Zero-Wait Burst Engine (%s) on PORT=%s...", NODE_NAME, PORT)
+    logger.info("Starting v19.8 Verified-Delivery Engine (%s) on PORT=%s...", NODE_NAME, PORT)
     asyncio.run(run_node())
 
 
