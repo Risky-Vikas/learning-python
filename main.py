@@ -40,14 +40,25 @@ except ImportError:
     HAS_TELEGRAM = False
 
 # ==================== ALL SETTINGS HARDCODED HERE (NO RAILWAY VARIABLES NEEDED) ====================
-ACCESS_KEY = "ishaxann1234"       # Netlify Dashboard API Key + Telegram Access Key
-VNC_PASS = "ishaxann1234"         # noVNC + RealVNC Viewer Password
-PORT = 8080                       # Railway Public Domain Target Port
-NOVNC_INTERNAL_PORT = 6080        # Internal noVNC WebSocket/HTTP port (do not change)
-NODE_NAME = "Ishaxann-Node"       # Display name on Landing Page & Dashboard
-AUTO_START_CHROME = True          # Auto-boot Low-RAM Chrome + VNC on container start/restart
-BOT_TOKEN = ""                    # Optional: paste Telegram Bot Token here if you also want TG panel
-PROXY_URL = ""                    # Optional: paste HTTP/SOCKS proxy URL here if needed
+ACCESS_KEY = "ishaxann1234"        # Netlify Dashboard API Key + Telegram Access Key
+VNC_PASS = "ishaxann1234"          # noVNC + RealVNC Viewer Password
+PORT = 8080                        # Railway Public Domain Target Port
+NOVNC_INTERNAL_PORT = 6080         # Internal noVNC WebSocket/HTTP port (do not change)
+NODE_NAME = "Ishaxann-Node"        # Display name on Landing Page & Dashboard
+AUTO_START_CHROME = True           # Auto-boot Ultra-Light Chrome + VNC on container start/restart
+TEXTBOX_ONLY_DEFAULT = True        # Hide IG chat feed & sidebar while sending (zero paint/render lag)
+SPAM_SHIELD_DEFAULT = True         # Drop heavy incoming WS spam frames before React parses them
+SHIELD_MIN_BYTES = 420             # Keep small MQTT ACKs/control frames; drop heavy incoming spam (>420B)
+AUTO_SLEEP_VNC_ON_SEND = True      # Auto-sleep x11vnc/noVNC when sending starts (frees CPU & RAM)
+VERIFY_EVERY_N_MSGS = 12           # Zero-Wait pipelined burst for 11/12 msgs, full verify on every 12th
+MAX_CONSECUTIVE_TIMEOUTS = 3       # Auto hard-restart Chrome after 3 consecutive TimeoutErrors/freezes
+RAM_GUARD_PERCENT = 0.78           # Flush only when REAL active RAM hits 78% of container limit (~745 MB)
+RAM_GUARD_FALLBACK_MB = 740        # Fallback threshold if container limit is unlimited
+DOM_GROWTH_FLUSH_DELTA = 4500      # Flush only if DOM grows by +4500 nodes above clean baseline
+MIN_MSGS_BEFORE_GUARD_FLUSH = 30   # Never thrash-reload on startup
+MAX_NO_TEXTBOX_STREAK = 10         # Auto-unblock & reload if stuck on skeleton screen (~15s)
+BOT_TOKEN = ""                     # Optional: paste Telegram Bot Token here if you also want TG panel
+PROXY_URL = ""                     # Optional: paste HTTP/SOCKS proxy URL here if needed
 CDP_HTTP_URL = "http://127.0.0.1:9222/json"
 
 DATA_DIR = Path(
@@ -141,16 +152,24 @@ ZERO_WIDTH_CHARS = ("\u200b", "\u200c", "\u200d")
 SPAM_MODES = ("custom_list", "emoji_mix", "raw_target")
 
 SPEED_PROFILES = {
-    "Turbo Web": {"delay": 0.08, "burst": 30, "rest": 1.5, "cooldown": 90.0},
-    "Fast Safe": {"delay": 0.35, "burst": 20, "rest": 2.5, "cooldown": 120.0},
-    "Stealth 24/7": {"delay": 1.10, "burst": 12, "rest": 6.0, "cooldown": 180.0},
+    "Turbo Web": {"delay": 0.04, "burst": 45, "rest": 0.9, "cooldown": 90.0},
+    "Fast Safe": {"delay": 0.25, "burst": 28, "rest": 1.8, "cooldown": 120.0},
+    "Stealth 24/7": {"delay": 1.00, "burst": 14, "rest": 5.0, "cooldown": 180.0},
 }
 PROFILE_ORDER = ("Turbo Web", "Fast Safe", "Stealth 24/7")
 RELOAD_EVERY_OPTIONS = (30, 45, 70, 0)
 
+# Safe media-only block: NEVER blocks /api/v1/* endpoints so IG Direct hydrates fast & cleanly
 LITE_BLOCKED_URLS = [
-    "*.mp4*", "*.webm*", "*.m4a*", "*.jpg*", "*.jpeg*",
-    "*.webp*", "*.gif*", "*.heic*", "*.woff2*", "*video*.cdninstagram.com*",
+    "*.mp4*", "*.webm*", "*.m4a*", "*.m3u8*", "*.mp3*", "*.ogg*",
+    "*.jpg*", "*.jpeg*", "*.webp*", "*.gif*", "*.heic*", "*.avif*",
+    "*.woff2*", "*.ttf*", "*.otf*",
+    "*video*.cdninstagram.com*",
+    "*scontent*.cdninstagram.com*",
+    "*scontent*.fbcdn.net*",
+    "*/logging_client_events*",
+    "*/ajax/bz*",
+    "*graph.instagram.com/logging*",
 ]
 
 # ==================== UNIFIED NODE STATE ====================
@@ -161,13 +180,18 @@ NODE_STATE: dict = {
     "message_pack": "Attack",
     "spam_mode": "custom_list",
     "speed_profile": "Fast Safe",
-    "reload_every": 45,
+    "reload_every": 70,
     "lite_media_block": True,
+    "textbox_only_mode": TEXTBOX_ONLY_DEFAULT,
+    "spam_shield": SPAM_SHIELD_DEFAULT,
     "running": False,
     "rdp_mode": True,
     "sent_count": 0,
     "reload_count": 0,
+    "chrome_restart_count": 0,
+    "shield_dropped": 0,
     "error_count": 0,
+    "dom_nodes": 0,
     "step_counter": 0,
     "start_ts": 0.0,
     "last_error": None,
@@ -181,6 +205,7 @@ RUNTIME = {
     "tg_bot": None,
     "tg_awaiting": {},
     "rdp_lock": None,
+    "vnc_manual_wake_until": 0.0,
 }
 
 BROWSER_STATE = {
@@ -220,25 +245,68 @@ def _wait_tcp_open(host: str, port: int, max_wait: float = 8.0) -> bool:
     return False
 
 
-def get_container_ram_str() -> str:
+def get_container_ram_stats() -> tuple[float | None, float | None, float | None]:
+    """Returns (working_set_mb, total_mb, limit_mb), excluding reclaimable Linux file cache."""
     try:
-        cg2 = Path("/sys/fs/cgroup/memory.current")
-        if cg2.exists():
-            used = int(cg2.read_text().strip())
+        cg2_cur = Path("/sys/fs/cgroup/memory.current")
+        if cg2_cur.exists():
+            total_b = int(cg2_cur.read_text().strip())
             max_p = Path("/sys/fs/cgroup/memory.max")
             limit_txt = max_p.read_text().strip() if max_p.exists() else "max"
-            used_mb = used / (1024 * 1024)
-            if limit_txt.isdigit():
-                lim_mb = int(limit_txt) / (1024 * 1024)
-                return f"{used_mb:.0f} / {lim_mb:.0f} MB"
-            return f"{used_mb:.0f} MB"
+            lim_mb = int(limit_txt) / (1024 * 1024) if limit_txt.isdigit() else None
+
+            working_b = total_b
+            stat_p = Path("/sys/fs/cgroup/memory.stat")
+            if stat_p.exists():
+                stats = {}
+                for line in stat_p.read_text().splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].isdigit():
+                        stats[parts[0]] = int(parts[1])
+                if "inactive_file" in stats:
+                    working_b = max(0, total_b - stats["inactive_file"])
+                elif "anon" in stats:
+                    working_b = stats["anon"]
+
+            return working_b / (1024 * 1024), total_b / (1024 * 1024), lim_mb
+
         cg1 = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
         if cg1.exists():
-            used_mb = int(cg1.read_text().strip()) / (1024 * 1024)
-            return f"{used_mb:.0f} MB"
+            total_mb = int(cg1.read_text().strip()) / (1024 * 1024)
+            return total_mb, total_mb, None
     except Exception:
         pass
-    return "N/A"
+    return None, None, None
+
+
+def get_container_ram_str() -> str:
+    work_mb, total_mb, lim_mb = get_container_ram_stats()
+    shown_mb = work_mb if work_mb is not None else total_mb
+    if shown_mb is None:
+        return "N/A"
+    if lim_mb is not None:
+        return f"{shown_mb:.0f} / {lim_mb:.0f} MB"
+    return f"{shown_mb:.0f} MB"
+
+
+def is_ram_pressure_high() -> tuple[bool, str]:
+    work_mb, _, lim_mb = get_container_ram_stats()
+    if work_mb is None:
+        return False, ""
+    threshold = float(RAM_GUARD_FALLBACK_MB)
+    if lim_mb is not None and lim_mb > 300:
+        threshold = max(620.0, lim_mb * RAM_GUARD_PERCENT)
+    if work_mb >= threshold:
+        return True, f"{work_mb:.0f}MB >= {threshold:.0f}MB"
+    return False, ""
+
+
+def compute_staggered_reload_limit(base_reload: int) -> int:
+    """Adds +/-15% stagger so multiple Railway nodes never reload at the exact same second."""
+    if base_reload <= 0:
+        return 0
+    jitter = max(3, int(round(base_reload * 0.15)))
+    return max(20, base_reload + random.randint(-jitter, jitter))
 
 
 def save_state_to_disk() -> None:
@@ -252,10 +320,13 @@ def save_state_to_disk() -> None:
             "speed_profile": NODE_STATE["speed_profile"],
             "reload_every": int(NODE_STATE["reload_every"]),
             "lite_media_block": bool(NODE_STATE["lite_media_block"]),
+            "textbox_only_mode": bool(NODE_STATE["textbox_only_mode"]),
+            "spam_shield": bool(NODE_STATE["spam_shield"]),
             "running": bool(NODE_STATE["running"]),
             "rdp_mode": bool(NODE_STATE["rdp_mode"]),
             "sent_count": int(NODE_STATE["sent_count"]),
             "reload_count": int(NODE_STATE["reload_count"]),
+            "chrome_restart_count": int(NODE_STATE["chrome_restart_count"]),
             "error_count": int(NODE_STATE["error_count"]),
             "auth_tg_users": list(set(NODE_STATE.get("auth_tg_users", []))),
             "notify_chat_id": NODE_STATE.get("notify_chat_id"),
@@ -299,11 +370,11 @@ def _apply_loaded_dict(saved: dict) -> None:
     if pack not in MESSAGE_PACKS:
         pack = "Attack"
     try:
-        reload_every = int(saved.get("reload_every", 45))
+        reload_every = int(saved.get("reload_every", 70))
     except Exception:
-        reload_every = 45
+        reload_every = 70
     if reload_every not in RELOAD_EVERY_OPTIONS:
-        reload_every = 45
+        reload_every = 70
     mode = saved.get("spam_mode", "custom_list")
     if mode not in SPAM_MODES:
         mode = "custom_list"
@@ -318,10 +389,13 @@ def _apply_loaded_dict(saved: dict) -> None:
             "speed_profile": profile,
             "reload_every": reload_every,
             "lite_media_block": bool(saved.get("lite_media_block", True)),
+            "textbox_only_mode": bool(saved.get("textbox_only_mode", TEXTBOX_ONLY_DEFAULT)),
+            "spam_shield": bool(saved.get("spam_shield", SPAM_SHIELD_DEFAULT)),
             "running": bool(saved.get("running", False)),
             "rdp_mode": bool(saved.get("rdp_mode", AUTO_START_CHROME)),
             "sent_count": int(saved.get("sent_count", 0) or 0),
             "reload_count": int(saved.get("reload_count", 0) or 0),
+            "chrome_restart_count": int(saved.get("chrome_restart_count", 0) or 0),
             "error_count": int(saved.get("error_count", 0) or 0),
             "auth_tg_users": [int(u) for u in saved.get("auth_tg_users", []) if str(u).isdigit()],
             "notify_chat_id": saved.get("notify_chat_id"),
@@ -329,7 +403,7 @@ def _apply_loaded_dict(saved: dict) -> None:
     )
 
 
-# ==================== SAFE PROCESS CLEANUP + LOW-RAM CHROMIUM/VNC STACK ====================
+# ==================== ULTRA-LIGHT CHROMIUM + DETACHABLE VNC STACK ====================
 def _find_chromium_bin() -> str:
     for candidate in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
         path = shutil.which(candidate)
@@ -401,9 +475,9 @@ def _start_vnc_only() -> list:
                 "-shared",
                 "-noxdamage",
                 "-defer",
-                "30",
+                "40",
                 "-wait",
-                "30",
+                "40",
                 "-passwd",
                 VNC_PASS,
             ],
@@ -465,7 +539,10 @@ def _kill_browser_stack(core_procs: list | None = None, vnc_procs: list | None =
     _trim_memory()
 
 
-def _start_chromium_stack(start_url: str = "https://www.instagram.com/direct/inbox/") -> tuple[list, list]:
+def _start_chromium_stack(
+    start_url: str = "https://www.instagram.com/direct/inbox/",
+    with_vnc: bool = True,
+) -> tuple[list, list]:
     _kill_browser_stack([], [])
 
     env = os.environ.copy()
@@ -482,7 +559,7 @@ def _start_chromium_stack(start_url: str = "https://www.instagram.com/direct/inb
     core_procs = []
 
     xvfb = subprocess.Popen(
-        ["Xvfb", ":99", "-screen", "0", "1024x680x16", "-ac", "-nolisten", "tcp"],
+        ["Xvfb", ":99", "-screen", "0", "860x560x16", "-ac", "-nolisten", "tcp"],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -510,9 +587,9 @@ def _start_chromium_stack(start_url: str = "https://www.instagram.com/direct/inb
             stderr=subprocess.DEVNULL,
         )
     )
-    time.sleep(0.4)
+    time.sleep(0.35)
 
-    vnc_procs = _start_vnc_only()
+    vnc_procs = _start_vnc_only() if with_vnc else []
 
     RDP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     _clear_chromium_locks(RDP_PROFILE_DIR)
@@ -522,6 +599,18 @@ def _start_chromium_stack(start_url: str = "https://www.instagram.com/direct/inb
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-webgl",
+        "--disable-webgl2",
+        "--disable-3d-apis",
+        "--disable-renderer-accessibility",
+        "--disable-ipc-flooding-protection",
+        "--disable-spell-checking",
+        "--disable-background-networking",
+        "--disable-client-side-phishing-detection",
+        "--disable-hang-monitor",
+        "--disable-prompt-on-repost",
+        "--disable-domain-reliability",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-blink-features=AutomationControlled",
@@ -532,14 +621,18 @@ def _start_chromium_stack(start_url: str = "https://www.instagram.com/direct/inb
         "--mute-audio",
         "--disable-smooth-scrolling",
         "--disable-component-update",
+        "--disable-breakpad",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--metrics-recording-only",
         "--no-pings",
         "--renderer-process-limit=1",
         "--process-per-site",
-        "--disk-cache-size=10485760",
+        "--disk-cache-size=33554432",
         "--media-cache-size=1048576",
         "--js-flags=--max-old-space-size=256",
-        "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,PaintHolding,CalculateNativeWinOcclusion",
-        "--window-size=1024,680",
+        "--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,PaintHolding,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,AutofillServerCommunication",
+        "--window-size=860,560",
         "--window-position=0,0",
         f"--user-data-dir={str(RDP_PROFILE_DIR)}",
         "--remote-debugging-address=127.0.0.1",
@@ -557,11 +650,141 @@ def _start_chromium_stack(start_url: str = "https://www.instagram.com/direct/inb
             stderr=subprocess.DEVNULL,
         )
     )
-    logger.info("[RDP] Low-RAM Chromium launched (profile=%s, cdp=9222, vnc=5900).", RDP_PROFILE_DIR)
+    logger.info(
+        "[RDP] Ultra-Light Chromium launched (860x560x16, profile=%s, cdp=9222, vnc=%s).",
+        RDP_PROFILE_DIR,
+        "ON" if with_vnc else "SLEEP",
+    )
     return core_procs, vnc_procs
 
 
-# ==================== CHROMIUM CDP CONTROLLER ====================
+# ==================== INCOMING WEBSOCKET SPAM SHIELD (PRE-REACT MQTT FILTER) ====================
+JS_WS_SPAM_SHIELD_PRELOAD = f"""
+(() => {{
+  if (window.__ixWsShieldInstalled) return;
+  window.__ixWsShieldInstalled = true;
+  window.__ixShieldActive = false;
+  window.__ixShieldDropped = 0;
+
+  const MIN_DROP_BYTES = {SHIELD_MIN_BYTES};
+  const OrigWS = window.WebSocket;
+  if (!OrigWS) return;
+  const origSend = OrigWS.prototype.send;
+
+  // Parses MQTT v3.1.1 PUBLISH packet to decide whether to drop heavy incoming spam & send QoS-1 PUBACK
+  function shouldDropMqttFrame(ws, data) {{
+    if (!window.__ixShieldActive) return false;
+    if (!(data instanceof ArrayBuffer)) return false;
+    const len = data.byteLength;
+    if (len <= MIN_DROP_BYTES) return false;
+
+    const u8 = new Uint8Array(data);
+    const b0 = u8[0];
+    const pktType = (b0 >> 4) & 0x0f;
+    // Only filter MQTT PUBLISH (3). Always let CONNACK(2), PUBACK(4), SUBACK(9), PINGRESP(13) pass!
+    if (pktType !== 3) return false;
+
+    const qos = (b0 >> 1) & 0x03;
+
+    // Decode MQTT variable-length remaining length (1..4 bytes)
+    let pos = 1;
+    for (let i = 0; i < 4; i++) {{
+      if (pos >= len) return false;
+      const b = u8[pos++];
+      if ((b & 0x80) === 0) break;
+    }}
+
+    if (pos + 2 > len) return false;
+    const topicLen = (u8[pos] << 8) | u8[pos + 1];
+    pos += 2;
+    if (pos + topicLen > len) return false;
+
+    // If QoS 1, immediately send a 4-byte MQTT PUBACK so Instagram's broker doesn't stall or resend
+    if (qos === 1 && pos + 2 <= len && ws.readyState === 1) {{
+      const pidHi = u8[pos];
+      const pidLo = u8[pos + 1];
+      try {{
+        origSend.call(ws, new Uint8Array([0x40, 0x02, pidHi, pidLo]));
+      }} catch (e) {{}}
+    }}
+
+    window.__ixShieldDropped = (window.__ixShieldDropped || 0) + 1;
+    return true;
+  }}
+
+  function wrapChatSocket(ws, urlStr) {{
+    const isChatWs = /edge-chat|chat\\.instagram|mqtt|direct/i.test(urlStr || "");
+    if (!isChatWs) return ws;
+
+    const origAdd = ws.addEventListener.bind(ws);
+    const origRemove = ws.removeEventListener.bind(ws);
+    const listenerMap = new WeakMap();
+
+    ws.addEventListener = function(type, listener, options) {{
+      if (type === "message" && typeof listener === "function") {{
+        const wrapped = function(ev) {{
+          try {{
+            if (shouldDropMqttFrame(ws, ev && ev.data)) return;
+          }} catch (e) {{}}
+          return listener.call(this, ev);
+        }};
+        listenerMap.set(listener, wrapped);
+        return origAdd(type, wrapped, options);
+      }}
+      return origAdd(type, listener, options);
+    }};
+
+    ws.removeEventListener = function(type, listener, options) {{
+      if (type === "message" && listenerMap.has(listener)) {{
+        return origRemove(type, listenerMap.get(listener), options);
+      }}
+      return origRemove(type, listener, options);
+    }};
+
+    let userOnMessage = null;
+    try {{
+      const desc = Object.getOwnPropertyDescriptor(OrigWS.prototype, "onmessage");
+      if (desc && desc.set) {{
+        Object.defineProperty(ws, "onmessage", {{
+          configurable: true,
+          get() {{ return userOnMessage; }},
+          set(fn) {{
+            userOnMessage = fn;
+            if (typeof fn === "function") {{
+              desc.set.call(ws, function(ev) {{
+                try {{
+                  if (shouldDropMqttFrame(ws, ev && ev.data)) return;
+                }} catch (e) {{}}
+                return fn.call(this, ev);
+              }});
+            }} else {{
+              desc.set.call(ws, fn);
+            }}
+          }}
+        }});
+      }}
+    }} catch (e) {{}}
+
+    return ws;
+  }}
+
+  function ShieldedWebSocket(url, protocols) {{
+    const ws = protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url);
+    return wrapChatSocket(ws, String(url || ""));
+  }}
+  ShieldedWebSocket.prototype = OrigWS.prototype;
+  ShieldedWebSocket.CONNECTING = OrigWS.CONNECTING;
+  ShieldedWebSocket.OPEN = OrigWS.OPEN;
+  ShieldedWebSocket.CLOSING = OrigWS.CLOSING;
+  ShieldedWebSocket.CLOSED = OrigWS.CLOSED;
+  Object.setPrototypeOf(ShieldedWebSocket, OrigWS);
+
+  window.WebSocket = ShieldedWebSocket;
+}})();
+"""
+
+
+# ==================== PIPELINED CHROMIUM CDP CONTROLLER ====================
 async def find_instagram_cdp_target(session: aiohttp.ClientSession) -> dict | None:
     try:
         async with session.get(CDP_HTTP_URL, timeout=aiohttp.ClientTimeout(total=4)) as resp:
@@ -596,7 +819,7 @@ async def wait_for_cdp_ready(timeout_sec: float = 20.0) -> bool:
         while time.monotonic() < deadline:
             if await find_instagram_cdp_target(session):
                 return True
-            await asyncio.sleep(0.8)
+            await asyncio.sleep(0.7)
     return False
 
 
@@ -605,32 +828,43 @@ class CDPPageController:
         self.ws = ws
         self._req_id = 0
 
-    async def send(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+    async def _wait_for_id(self, target_id: int, method_label: str, timeout: float = 7.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise asyncio.TimeoutError(f"CDP timeout on {method_label}")
+            msg = await self.ws.receive(timeout=rem)
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                data = json.loads(msg.data)
+                if data.get("method") == "Inspector.targetCrashed":
+                    raise RuntimeError("Tab crashed (Aw, Snap!)")
+                if data.get("id") == target_id:
+                    if "error" in data:
+                        raise RuntimeError(f"CDP error ({method_label}): {data['error']}")
+                    return data.get("result", {})
+            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
+                raise ConnectionError("Chromium CDP WebSocket disconnected.")
+
+    async def send(self, method: str, params: dict | None = None, timeout: float = 7.0) -> dict:
         self._req_id += 1
         cid = self._req_id
         payload = {"id": cid, "method": method}
         if params:
             payload["params"] = params
         await self.ws.send_json(payload)
+        return await self._wait_for_id(cid, method, timeout=timeout)
 
-        deadline = time.monotonic() + timeout
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise asyncio.TimeoutError(f"CDP timeout on {method}")
-            msg = await self.ws.receive(timeout=rem)
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                data = json.loads(msg.data)
-                if data.get("method") == "Inspector.targetCrashed":
-                    raise RuntimeError("Tab crashed (Aw, Snap!)")
-                if data.get("id") == cid:
-                    if "error" in data:
-                        raise RuntimeError(f"CDP error ({method}): {data['error']}")
-                    return data.get("result", {})
-            elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
-                raise ConnectionError("Chromium CDP WebSocket disconnected.")
+    async def send_pipelined(self, commands: list[tuple[str, dict]], timeout: float = 7.0) -> dict:
+        """Flushes multiple CDP commands back-to-back in a single RTT burst."""
+        last_id = 0
+        for method, params in commands:
+            self._req_id += 1
+            last_id = self._req_id
+            await self.ws.send_json({"id": last_id, "method": method, "params": params})
+        return await self._wait_for_id(last_id, commands[-1][0], timeout=timeout)
 
-    async def evaluate(self, expression: str, timeout: float = 8.0):
+    async def evaluate(self, expression: str, timeout: float = 6.5):
         res = await self.send(
             "Runtime.evaluate",
             {"expression": expression, "returnByValue": True, "awaitPromise": True},
@@ -641,33 +875,48 @@ class CDPPageController:
             raise RuntimeError(f"JS eval error: {desc}")
         return res.get("result", {}).get("value")
 
-    async def navigate(self, url: str) -> None:
-        await self.send("Page.navigate", {"url": url})
+    async def install_ws_shield_on_new_doc(self) -> None:
+        try:
+            await self.send(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": JS_WS_SPAM_SHIELD_PRELOAD},
+                timeout=5.0,
+            )
+        except Exception as exc:
+            logger.debug("WS shield preload hook skipped: %s", exc)
 
-    async def reload(self, ignore_cache: bool = True) -> None:
-        await self.send("Page.reload", {"ignoreCache": ignore_cache})
+    async def set_ws_shield_active(self, active: bool) -> None:
+        flag = "true" if active else "false"
+        try:
+            await self.evaluate(f"window.__ixShieldActive = {flag};", timeout=3.0)
+        except Exception:
+            pass
+
+    async def navigate(self, url: str) -> None:
+        await self.send("Page.navigate", {"url": url}, timeout=10.0)
+
+    async def reload(self, ignore_cache: bool = False) -> None:
+        await self.send("Page.reload", {"ignoreCache": ignore_cache}, timeout=10.0)
 
     async def set_lite_network(self, enable: bool) -> None:
         try:
-            await self.send("Network.enable")
-            await self.send("Network.setBlockedURLs", {"urls": LITE_BLOCKED_URLS if enable else []})
+            await self.send("Network.enable", timeout=5.0)
+            await self.send("Network.setBlockedURLs", {"urls": LITE_BLOCKED_URLS if enable else []}, timeout=5.0)
         except Exception:
             pass
 
     async def force_v8_gc(self) -> None:
         try:
-            await self.send("HeapProfiler.collectGarbage", timeout=4.0)
+            await self.send("HeapProfiler.collectGarbage", timeout=3.5)
         except Exception:
             pass
 
     async def click_point(self, x: float, y: float) -> None:
-        await self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
-        )
-        await self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        await self.send_pipelined(
+            [
+                ("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
+                ("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
+            ]
         )
 
     async def press_enter(self) -> None:
@@ -679,11 +928,42 @@ class CDPPageController:
             "text": "\r",
             "unmodifiedText": "\r",
         }
-        await self.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key_params})
-        await self.send("Input.dispatchKeyEvent", {"type": "char", **key_params})
-        await self.send(
-            "Input.dispatchKeyEvent",
-            {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
+        await self.send_pipelined(
+            [
+                ("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key_params}),
+                ("Input.dispatchKeyEvent", {"type": "char", **key_params}),
+                (
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
+                ),
+            ]
+        )
+
+    async def paste_and_send_fast_burst(self, text: str) -> None:
+        """
+        Zero-Wait 1-RTT burst: fires pre-compiled paste JS + Enter keystroke in ONE pipelined batch.
+        Cuts CDP latency ~3x compared to sequential paste -> sleep -> check -> enter.
+        """
+        expr = f"window.__ixPaste ? window.__ixPaste({json.dumps(text, ensure_ascii=False)}) : -1"
+        key_params = {
+            "key": "Enter",
+            "code": "Enter",
+            "windowsVirtualKeyCode": 13,
+            "nativeVirtualKeyCode": 13,
+            "text": "\r",
+            "unmodifiedText": "\r",
+        }
+        await self.send_pipelined(
+            [
+                ("Runtime.evaluate", {"expression": expr, "returnByValue": False, "awaitPromise": False}),
+                ("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key_params}),
+                ("Input.dispatchKeyEvent", {"type": "char", **key_params}),
+                (
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13},
+                ),
+            ],
+            timeout=6.0,
         )
 
     async def insert_text(self, text: str) -> None:
@@ -694,44 +974,122 @@ class CDPPageController:
         return base64.b64decode(res["data"])
 
 
-JS_INSPECT_PAGE = r"""
+# ==================== ZERO-PAINT TEXTBOX-ONLY + PRE-COMPILED FAST HELPERS ====================
+JS_RESTORE_PAGE = r"""
 (() => {
-  const url = window.location.href || "";
-  if (url.includes("/accounts/login") || url.includes("/challenge/")) {
-    return { status: "login_required", url };
-  }
+  window.__ixShieldActive = false;
+  const st1 = document.getElementById("ishaxann-textbox-only-css");
+  if (st1) st1.remove();
+  const st2 = document.getElementById("ishaxann-lite-css");
+  if (st2) st2.remove();
+  const hidden = document.querySelectorAll('[data-ix-hide="1"]');
+  for (let i = 0; i < hidden.length; i++) hidden[i].removeAttribute("data-ix-hide");
+  const kept = document.querySelectorAll('[data-ix-keep="1"]');
+  for (let i = 0; i < kept.length; i++) kept[i].removeAttribute("data-ix-keep");
+  return { restored: true };
+})()
+"""
 
-  if (!document.getElementById("ishaxann-lite-css")) {
+
+def _js_inspect_page(textbox_only: bool) -> str:
+    tb_flag = "true" if textbox_only else "false"
+    return f"""
+(() => {{
+  const TEXTBOX_ONLY = {tb_flag};
+  const url = window.location.href || "";
+
+  if (!window.__ixHelpersReady) {{
+    window.__ixHelpersReady = true;
+    window.__ixPaste = function(text) {{
+      let el = window.__igBox;
+      if (!el || !el.isConnected) {{
+        el = document.querySelector('div[role="textbox"][contenteditable="true"]')
+          || document.querySelector('div[aria-label*="Message"][contenteditable="true"]')
+          || document.querySelector('[data-lexical-editor="true"][contenteditable="true"]');
+        window.__igBox = el;
+      }}
+      if (!el) return -1;
+      el.focus();
+      try {{
+        const dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        el.dispatchEvent(new ClipboardEvent("paste", {{
+          clipboardData: dt,
+          bubbles: true,
+          cancelable: true
+        }}));
+      }} catch (e) {{}}
+      return (el.innerText || el.textContent || "").trim().length;
+    }};
+
+    window.__ixCheckSend = function() {{
+      const el = window.__igBox || document.querySelector('div[role="textbox"][contenteditable="true"]');
+      const rem = el ? (el.innerText || el.textContent || "").trim().length : 0;
+      if (rem === 0) return 0;
+      const btns = document.querySelectorAll('div[role="button"], button');
+      for (let i = 0; i < btns.length; i++) {{
+        const t = (btns[i].innerText || "").trim().toLowerCase();
+        if (t === "send") {{
+          const r = btns[i].getBoundingClientRect();
+          if (r.width > 10 && r.height > 10) {{
+            return [r.left + r.width / 2, r.top + r.height / 2];
+          }}
+        }}
+      }}
+      return 1;
+    }};
+  }}
+
+  function restoreFullUi() {{
+    const st1 = document.getElementById("ishaxann-textbox-only-css");
+    if (st1) st1.remove();
+    const hidden = document.querySelectorAll('[data-ix-hide="1"]');
+    for (let i = 0; i < hidden.length; i++) hidden[i].removeAttribute("data-ix-hide");
+    const kept = document.querySelectorAll('[data-ix-keep="1"]');
+    for (let i = 0; i < kept.length; i++) kept[i].removeAttribute("data-ix-keep");
+  }}
+
+  if (url.includes("/accounts/login") || url.includes("/challenge/")) {{
+    window.__ixShieldActive = false;
+    restoreFullUi();
+    return {{ status: "login_required", url, dom_nodes: 0, shield_installed: !!window.__ixWsShieldInstalled, shield_dropped: window.__ixShieldDropped || 0 }};
+  }}
+
+  if (!document.getElementById("ishaxann-lite-css")) {{
     const st = document.createElement("style");
     st.id = "ishaxann-lite-css";
     st.textContent = `
-      *, *::before, *::after {
+      *, *::before, *::after {{
         animation: none !important;
         transition: none !important;
         scroll-behavior: auto !important;
-      }
-      img, video {
+        box-shadow: none !important;
+        text-shadow: none !important;
+        filter: none !important;
+        backdrop-filter: none !important;
+      }}
+      img, video, svg, canvas {{
         visibility: hidden !important;
-      }
+      }}
     `;
     (document.head || document.documentElement).appendChild(st);
-  }
+  }}
 
   const btns = document.querySelectorAll('button, div[role="button"]');
-  for (let i = 0; i < btns.length; i++) {
+  for (let i = 0; i < btns.length; i++) {{
     const b = btns[i];
     const t = (b.innerText || "").trim().toLowerCase();
-    if (t === "not now" || t === "decline" || t === "dismiss") {
+    if (t === "not now" || t === "decline" || t === "dismiss") {{
       const r = b.getBoundingClientRect();
-      if (r.width > 20 && r.height > 15) {
+      if (r.width > 20 && r.height > 15) {{
         b.click();
         break;
-      }
-    }
-  }
+      }}
+    }}
+  }}
 
   const dialogs = document.querySelectorAll('[role="dialog"], [role="alert"]');
-  for (let i = 0; i < dialogs.length; i++) {
+  for (let i = 0; i < dialogs.length; i++) {{
     const txt = (dialogs[i].innerText || "").toLowerCase();
     if (
       txt.includes("try again later") ||
@@ -740,10 +1098,10 @@ JS_INSPECT_PAGE = r"""
       txt.includes("cannot send messages") ||
       txt.includes("action blocked") ||
       txt.includes("temporarily blocked")
-    ) {
-      return { status: "rate_limited", detail: (dialogs[i].innerText || "").slice(0, 140), url };
-    }
-  }
+    ) {{
+      return {{ status: "rate_limited", detail: (dialogs[i].innerText || "").slice(0, 140), url, dom_nodes: 0, shield_installed: !!window.__ixWsShieldInstalled, shield_dropped: window.__ixShieldDropped || 0 }};
+    }}
+  }}
 
   const selectors = [
     'div[role="textbox"][contenteditable="true"]',
@@ -753,79 +1111,133 @@ JS_INSPECT_PAGE = r"""
     'p[contenteditable="true"]'
   ];
   let el = null;
-  for (let i = 0; i < selectors.length; i++) {
+  for (let i = 0; i < selectors.length; i++) {{
     const found = document.querySelector(selectors[i]);
-    if (found) {
+    if (found) {{
       const rect = found.getBoundingClientRect();
-      if (rect.width > 20 && rect.height > 10) {
+      if (rect.width > 20 && rect.height > 10) {{
         el = found;
         break;
-      }
-    }
-  }
+      }}
+    }}
+  }}
 
-  if (!el) return { status: "no_textbox", url };
+  if (!el) {{
+    if (!url.includes("/direct/t/")) restoreFullUi();
+    return {{
+      status: "no_textbox",
+      url,
+      dom_nodes: document.getElementsByTagName("*").length,
+      shield_installed: !!window.__ixWsShieldInstalled,
+      shield_dropped: window.__ixShieldDropped || 0
+    }};
+  }}
+
+  let tbApplied = false;
+  if (TEXTBOX_ONLY && url.includes("/direct/t/")) {{
+    let composerRoot = el;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {{
+      const hasFeed = cur.querySelector('[role="grid"], [role="row"], [aria-label*="Messages in conversation"], nav, [role="navigation"]');
+      const rect = cur.getBoundingClientRect();
+      if (hasFeed || rect.height > 250) break;
+      composerRoot = cur;
+      cur = cur.parentElement;
+    }}
+
+    if (composerRoot && composerRoot !== document.body && composerRoot !== document.documentElement) {{
+      if (!document.getElementById("ishaxann-textbox-only-css")) {{
+        const st = document.createElement("style");
+        st.id = "ishaxann-textbox-only-css";
+        st.textContent = `
+          html, body {{
+            background: #08080c !important;
+            overflow: hidden !important;
+          }}
+          [data-ix-hide="1"] {{
+            display: none !important;
+            visibility: hidden !important;
+            content-visibility: hidden !important;
+            contain: strict !important;
+            pointer-events: none !important;
+            font-size: 0 !important;
+            line-height: 0 !important;
+          }}
+        `;
+        (document.head || document.documentElement).appendChild(st);
+      }}
+
+      let node = composerRoot;
+      while (node && node !== document.body && node !== document.documentElement) {{
+        node.setAttribute("data-ix-keep", "1");
+        node.removeAttribute("data-ix-hide");
+        const parent = node.parentElement;
+        if (parent) {{
+          const children = parent.children;
+          for (let i = 0; i < children.length; i++) {{
+            const sib = children[i];
+            if (sib === node) continue;
+            const tag = sib.tagName;
+            if (tag === "STYLE" || tag === "SCRIPT" || tag === "LINK") continue;
+            if (
+              sib.getAttribute("role") === "dialog" ||
+              sib.getAttribute("role") === "alert" ||
+              sib.querySelector('[role="dialog"], [role="alert"]')
+            ) {{
+              continue;
+            }}
+            if (sib.getAttribute("data-ix-keep") !== "1") {{
+              sib.setAttribute("data-ix-hide", "1");
+            }}
+          }}
+        }}
+        node = parent;
+      }}
+
+      const checkRect = el.getBoundingClientRect();
+      if (checkRect.width > 20 && checkRect.height > 10) {{
+        tbApplied = true;
+      }} else {{
+        restoreFullUi();
+      }}
+    }}
+  }} else {{
+    restoreFullUi();
+  }}
+
   window.__igBox = el;
   const r = el.getBoundingClientRect();
-  return { status: "ready", url, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-})()
-"""
-
-
-def _js_fast_paste(text: str) -> str:
-    encoded = json.dumps(text, ensure_ascii=False)
-    return f"""
-(() => {{
-  let el = window.__igBox;
-  if (!el || !el.isConnected) {{
-    el = document.querySelector('div[role="textbox"][contenteditable="true"]')
-      || document.querySelector('div[aria-label*="Message"][contenteditable="true"]')
-      || document.querySelector('[data-lexical-editor="true"][contenteditable="true"]');
-    window.__igBox = el;
-  }}
-  if (!el) return {{ ok: false, len: 0 }};
-  el.focus();
-  const text = {encoded};
-  try {{
-    const dt = new DataTransfer();
-    dt.setData("text/plain", text);
-    el.dispatchEvent(new ClipboardEvent("paste", {{
-      clipboardData: dt,
-      bubbles: true,
-      cancelable: true
-    }}));
-  }} catch (e) {{}}
-  const len = (el.innerText || el.textContent || "").trim().length;
-  return {{ ok: true, len }};
+  return {{
+    status: "ready",
+    url,
+    textbox_only: tbApplied,
+    dom_nodes: document.getElementsByTagName("*").length,
+    shield_installed: !!window.__ixWsShieldInstalled,
+    shield_dropped: window.__ixShieldDropped || 0,
+    x: r.left + r.width / 2,
+    y: r.top + r.height / 2
+  }};
 }})()
 """
 
 
-JS_FAST_CHECK_SEND = r"""
-(() => {
-  const el = window.__igBox || document.querySelector('div[role="textbox"][contenteditable="true"]');
-  const rem = el ? (el.innerText || el.textContent || "").trim().length : 0;
-  if (rem === 0) return { cleared: true };
-  const btns = document.querySelectorAll('div[role="button"], button');
-  for (let i = 0; i < btns.length; i++) {
-    const t = (btns[i].innerText || "").trim().toLowerCase();
-    if (t === "send") {
-      const r = btns[i].getBoundingClientRect();
-      if (r.width > 10 && r.height > 10) {
-        return { cleared: false, sendX: r.left + r.width / 2, sendY: r.top + r.height / 2 };
-      }
-    }
-  }
-  return { cleared: false };
-})()
-"""
+def _js_call_paste(text: str) -> str:
+    return f"window.__ixPaste ? window.__ixPaste({json.dumps(text, ensure_ascii=False)}) : -1"
 
 
-async def wait_for_textbox_ready(cdp: CDPPageController, timeout_sec: float = 12.0) -> dict | None:
+JS_CALL_CHECK_SEND = "window.__ixCheckSend ? window.__ixCheckSend() : 0"
+
+
+async def wait_for_textbox_ready(
+    cdp: CDPPageController,
+    textbox_only: bool = True,
+    timeout_sec: float = 16.0,
+) -> dict | None:
     deadline = time.monotonic() + timeout_sec
+    expr = _js_inspect_page(textbox_only)
     while time.monotonic() < deadline:
         try:
-            info = await cdp.evaluate(JS_INSPECT_PAGE, timeout=5.0)
+            info = await cdp.evaluate(expr, timeout=5.5)
             if isinstance(info, dict) and info.get("status") in ("ready", "login_required", "rate_limited"):
                 return info
         except Exception:
@@ -928,7 +1340,7 @@ def _get_rdp_lock() -> asyncio.Lock:
     return RUNTIME["rdp_lock"]
 
 
-async def action_start_rdp(notify_tg: bool = False) -> dict:
+async def action_start_rdp(notify_tg: bool = False, with_vnc: bool = True) -> dict:
     async with _get_rdp_lock():
         if BROWSER_STATE["active"]:
             return {"ok": True, "message": "Chrome RDP already running"}
@@ -946,15 +1358,17 @@ async def action_start_rdp(notify_tg: bool = False) -> dict:
 
         loop = asyncio.get_running_loop()
         try:
-            core_procs, vnc_procs = await loop.run_in_executor(BG_EXECUTOR, _start_chromium_stack, start_url)
+            core_procs, vnc_procs = await loop.run_in_executor(
+                BG_EXECUTOR, _start_chromium_stack, start_url, with_vnc
+            )
             BROWSER_STATE["core_procs"] = core_procs
             BROWSER_STATE["vnc_procs"] = vnc_procs
             BROWSER_STATE["active"] = True
-            BROWSER_STATE["vnc_active"] = True
+            BROWSER_STATE["vnc_active"] = bool(with_vnc)
             BROWSER_STATE["booting"] = False
             if notify_tg:
                 await _notify_tg(
-                    f"<b>Low-RAM Chrome (v19.3) LIVE!</b>\n"
+                    f"<b>Combat-Ready Chrome (v19.7) LIVE!</b>\n"
                     f"<b>VNC Path:</b> <code>/vnc.html?resize=scale</code>\n"
                     f"<b>VNC Pass:</b> <code>{html.escape(VNC_PASS)}</code>"
                 )
@@ -968,6 +1382,52 @@ async def action_start_rdp(notify_tg: bool = False) -> dict:
             NODE_STATE["rdp_mode"] = False
             NODE_STATE["last_error"] = f"RDP Error: {repr(exc)[:140]}"
             save_state_to_disk()
+            return {"ok": False, "error": repr(exc)}
+
+
+async def action_hard_restart_chrome(keep_vnc: bool) -> dict:
+    async with _get_rdp_lock():
+        BROWSER_STATE["booting"] = True
+        BROWSER_STATE["active"] = False
+        old_core = list(BROWSER_STATE.get("core_procs") or [])
+        old_vnc = list(BROWSER_STATE.get("vnc_procs") or [])
+        BROWSER_STATE["core_procs"] = []
+        BROWSER_STATE["vnc_procs"] = []
+        BROWSER_STATE["vnc_active"] = False
+
+        wanted_tid = extract_thread_id(NODE_STATE.get("gc_link", ""))
+        start_url = (
+            f"https://www.instagram.com/direct/t/{wanted_tid}/"
+            if wanted_tid
+            else (NODE_STATE.get("last_gc_url") or "https://www.instagram.com/direct/inbox/")
+        )
+
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(BG_EXECUTOR, _kill_browser_stack, old_core, old_vnc)
+            await asyncio.sleep(0.8)
+            core_procs, vnc_procs = await loop.run_in_executor(
+                BG_EXECUTOR, _start_chromium_stack, start_url, keep_vnc
+            )
+            BROWSER_STATE["core_procs"] = core_procs
+            BROWSER_STATE["vnc_procs"] = vnc_procs
+            BROWSER_STATE["active"] = True
+            BROWSER_STATE["vnc_active"] = bool(keep_vnc)
+            BROWSER_STATE["booting"] = False
+            NODE_STATE["chrome_restart_count"] += 1
+            save_state_to_disk()
+            logger.info(
+                "[WATCHDOG] Hard-restarted Chrome cleanly (#%s, vnc=%s).",
+                NODE_STATE["chrome_restart_count"],
+                "ON" if keep_vnc else "SLEEP",
+            )
+            return {"ok": True, "restarts": NODE_STATE["chrome_restart_count"]}
+        except Exception as exc:
+            BROWSER_STATE["active"] = False
+            BROWSER_STATE["vnc_active"] = False
+            BROWSER_STATE["booting"] = False
+            NODE_STATE["last_error"] = f"Auto-restart error: {repr(exc)[:120]}"
+            logger.warning("[WATCHDOG] Chrome hard-restart failed: %s", exc)
             return {"ok": False, "error": repr(exc)}
 
 
@@ -988,18 +1448,21 @@ async def action_stop_rdp() -> dict:
         return {"ok": True, "message": "Chrome RDP stopped"}
 
 
-async def action_set_vnc(enable: bool) -> dict:
+async def action_set_vnc(enable: bool, manual: bool = False) -> dict:
     async with _get_rdp_lock():
         if not BROWSER_STATE["active"]:
             return {"ok": False, "error": "Start Chrome RDP first"}
         loop = asyncio.get_running_loop()
         if enable:
+            if manual:
+                RUNTIME["vnc_manual_wake_until"] = time.monotonic() + 180.0
             if not BROWSER_STATE["vnc_active"] or not _is_tcp_open("127.0.0.1", NOVNC_INTERNAL_PORT, 0.3):
                 vnc_procs = await loop.run_in_executor(BG_EXECUTOR, _start_vnc_only)
                 BROWSER_STATE["vnc_procs"] = vnc_procs
                 BROWSER_STATE["vnc_active"] = True
             return {"ok": True, "vnc_active": True}
         else:
+            RUNTIME["vnc_manual_wake_until"] = 0.0
             if BROWSER_STATE["vnc_active"]:
                 vnc_procs = list(BROWSER_STATE.get("vnc_procs") or [])
                 BROWSER_STATE["vnc_active"] = False
@@ -1019,12 +1482,31 @@ async def action_reload_tab() -> dict:
             async with session.ws_connect(target["webSocketDebuggerUrl"], heartbeat=20) as ws:
                 cdp = CDPPageController(ws)
                 await cdp.send("Page.enable")
-                await cdp.reload(ignore_cache=True)
+                await cdp.set_ws_shield_active(False)
+                await cdp.set_lite_network(False)
+                await cdp.reload(ignore_cache=False)
                 NODE_STATE["reload_count"] += 1
         return {"ok": True, "message": "Tab reloaded"}
     except Exception as exc:
         NODE_STATE["last_error"] = f"Reload error: {repr(exc)[:100]}"
         return {"ok": False, "error": repr(exc)}
+
+
+async def _restore_browser_ui_on_stop() -> None:
+    if not BROWSER_STATE["active"]:
+        return
+    try:
+        async with aiohttp.ClientSession() as session:
+            target = await find_instagram_cdp_target(session)
+            if not target:
+                return
+            async with session.ws_connect(target["webSocketDebuggerUrl"], heartbeat=15) as ws:
+                cdp = CDPPageController(ws)
+                await cdp.set_ws_shield_active(False)
+                await cdp.set_lite_network(False)
+                await cdp.evaluate(JS_RESTORE_PAGE, timeout=4.0)
+    except Exception:
+        pass
 
 
 async def action_start_sender() -> dict:
@@ -1038,8 +1520,10 @@ async def action_start_sender() -> dict:
     NODE_STATE["sent_count"] = 0
     NODE_STATE["reload_count"] = 0
     NODE_STATE["error_count"] = 0
+    NODE_STATE["shield_dropped"] = 0
     NODE_STATE["step_counter"] = 0
     NODE_STATE["start_ts"] = time.monotonic()
+    RUNTIME["vnc_manual_wake_until"] = 0.0
     save_state_to_disk()
 
     RUNTIME["worker_task"] = asyncio.create_task(cdp_web_sender_worker())
@@ -1057,33 +1541,46 @@ async def action_stop_sender() -> dict:
             await task
         except asyncio.CancelledError:
             pass
+    await _restore_browser_ui_on_stop()
     _trim_memory()
     return {"ok": True, "message": "Sender stopped"}
 
 
-# ==================== LOW-RAM FAST WEB CDP WORKER ====================
+# ==================== v19.7 SPAM-SHIELD + ZERO-WAIT FAST BURST WORKER ====================
 async def cdp_web_sender_worker() -> None:
     last_emoji = None
     burst_count = 0
     msgs_since_reload = 0
     nav_attempted_for = None
     need_recovery_reload = False
+    consecutive_timeouts = 0
+    cdp_missing_streak = 0
+    shield_total_offset = 0
 
     try:
         while NODE_STATE["running"]:
             if not BROWSER_STATE["active"]:
-                NODE_STATE["last_error"] = "Starting Low-RAM Chrome..."
-                await action_start_rdp(notify_tg=False)
+                NODE_STATE["last_error"] = "Starting Ultra-Light Chrome..."
+                await action_start_rdp(notify_tg=False, with_vnc=not AUTO_SLEEP_VNC_ON_SEND)
                 await wait_for_cdp_ready(20.0)
 
             try:
                 async with aiohttp.ClientSession() as session:
                     target = await find_instagram_cdp_target(session)
                     if not target:
-                        NODE_STATE["last_error"] = "Waiting for Chromium CDP (port 9222)..."
-                        await asyncio.sleep(1.5)
+                        cdp_missing_streak += 1
+                        NODE_STATE["last_error"] = f"Waiting for Chromium CDP ({cdp_missing_streak}/5)..."
+                        if cdp_missing_streak >= 5:
+                            cdp_missing_streak = 0
+                            keep_vnc = bool(BROWSER_STATE["vnc_active"]) and not AUTO_SLEEP_VNC_ON_SEND
+                            NODE_STATE["last_error"] = "CDP unresponsive — auto-restarting Chrome..."
+                            await action_hard_restart_chrome(keep_vnc=keep_vnc)
+                            await wait_for_cdp_ready(20.0)
+                        else:
+                            await asyncio.sleep(1.2)
                         continue
 
+                    cdp_missing_streak = 0
                     ws_url = target["webSocketDebuggerUrl"]
                     async with session.ws_connect(ws_url, heartbeat=25, max_msg_size=0) as ws:
                         cdp = CDPPageController(ws)
@@ -1094,6 +1591,19 @@ async def cdp_web_sender_worker() -> None:
                         except Exception:
                             pass
 
+                        # Register Incoming WebSocket Spam Shield for all future navigations/reloads
+                        await cdp.install_ws_shield_on_new_doc()
+
+                        # Always start with network unblocked so page hydrates fast & cleanly
+                        await cdp.set_lite_network(False)
+                        lite_enabled = False
+                        shield_armed = False
+                        shield_reload_done = False
+                        baseline_dom = 0
+                        no_textbox_streak = 0
+                        current_reload_limit = compute_staggered_reload_limit(int(NODE_STATE.get("reload_every", 70)))
+                        last_cfg_reload = int(NODE_STATE.get("reload_every", 70))
+
                         if need_recovery_reload:
                             need_recovery_reload = False
                             NODE_STATE["reload_count"] += 1
@@ -1103,34 +1613,76 @@ async def cdp_web_sender_worker() -> None:
                                 if wanted_tid
                                 else (NODE_STATE.get("last_gc_url") or "")
                             )
-                            logger.info("[CDP] Auto-recovering tab...")
+                            logger.info("[CDP] Auto-recovering tab cleanly...")
                             if rec_url:
                                 await cdp.navigate(rec_url)
                             else:
-                                await cdp.reload(ignore_cache=True)
-                            await wait_for_textbox_ready(cdp, timeout_sec=12.0)
+                                await cdp.reload(ignore_cache=False)
+                            await wait_for_textbox_ready(
+                                cdp,
+                                textbox_only=bool(NODE_STATE.get("textbox_only_mode", True)),
+                                timeout_sec=16.0,
+                            )
 
-                        lite_enabled = False
                         cached_box = None
                         inspect_countdown = 0
+                        fast_streak = 0
 
                         while NODE_STATE["running"]:
                             prof = SPEED_PROFILES.get(
                                 NODE_STATE.get("speed_profile", "Fast Safe"),
                                 SPEED_PROFILES["Fast Safe"],
                             )
+                            want_tb_only = bool(NODE_STATE.get("textbox_only_mode", True))
+                            want_shield = bool(NODE_STATE.get("spam_shield", True))
 
-                            reload_every = int(NODE_STATE.get("reload_every", 45))
-                            if reload_every > 0 and msgs_since_reload >= reload_every:
+                            cfg_reload = int(NODE_STATE.get("reload_every", 70))
+                            if cfg_reload != last_cfg_reload:
+                                last_cfg_reload = cfg_reload
+                                current_reload_limit = compute_staggered_reload_limit(cfg_reload)
+
+                            # 1. Staggered preventive reload (desyncs nodes so GC has zero silent gap)
+                            flush_reason = None
+                            if current_reload_limit > 0 and msgs_since_reload >= current_reload_limit:
+                                flush_reason = f"Staggered flush ({current_reload_limit} msgs)..."
+
+                            # 2. Active working-set RAM Guard (~78% limit after >=30 msgs)
+                            if not flush_reason and msgs_since_reload >= MIN_MSGS_BEFORE_GUARD_FLUSH:
+                                high_ram, ram_msg = is_ram_pressure_high()
+                                if high_ram:
+                                    flush_reason = f"RAM Guard flush ({ram_msg})..."
+
+                            # 3. Relative DOM Flood Guard (fires only if +4500 nodes appear above baseline)
+                            dom_limit = max(7500, baseline_dom + DOM_GROWTH_FLUSH_DELTA)
+                            if (
+                                not flush_reason
+                                and msgs_since_reload >= MIN_MSGS_BEFORE_GUARD_FLUSH
+                                and baseline_dom > 0
+                                and NODE_STATE.get("dom_nodes", 0) >= dom_limit
+                            ):
+                                flush_reason = f"Anti-Flood DOM flush ({NODE_STATE['dom_nodes']} nodes)..."
+
+                            if flush_reason:
+                                shield_total_offset = NODE_STATE.get("shield_dropped", 0)
                                 msgs_since_reload = 0
                                 burst_count = 0
+                                fast_streak = 0
                                 cached_box = None
                                 inspect_countdown = 0
+                                baseline_dom = 0
+                                no_textbox_streak = 0
+                                current_reload_limit = compute_staggered_reload_limit(cfg_reload)
                                 NODE_STATE["reload_count"] += 1
-                                NODE_STATE["last_error"] = "Auto-refreshing DOM to keep RAM low..."
+                                NODE_STATE["last_error"] = flush_reason
+                                if shield_armed:
+                                    await cdp.set_ws_shield_active(False)
+                                    shield_armed = False
+                                if lite_enabled:
+                                    await cdp.set_lite_network(False)
+                                    lite_enabled = False
                                 await cdp.force_v8_gc()
-                                await cdp.reload(ignore_cache=True)
-                                await wait_for_textbox_ready(cdp, timeout_sec=12.0)
+                                await cdp.reload(ignore_cache=False)
+                                await wait_for_textbox_ready(cdp, textbox_only=want_tb_only, timeout_sec=16.0)
                                 NODE_STATE["last_error"] = None
                                 _trim_memory()
                                 continue
@@ -1138,29 +1690,40 @@ async def cdp_web_sender_worker() -> None:
                             if burst_count >= prof["burst"]:
                                 burst_count = 0
                                 await cdp.force_v8_gc()
-                                rest_sec = prof["rest"] * random.uniform(0.85, 1.2)
+                                rest_sec = prof["rest"] * random.uniform(0.85, 1.15)
                                 await asyncio.sleep(rest_sec)
                                 continue
 
                             if cached_box is None or inspect_countdown <= 0:
-                                info = await cdp.evaluate(JS_INSPECT_PAGE)
+                                info = await cdp.evaluate(_js_inspect_page(want_tb_only))
                                 if not isinstance(info, dict):
-                                    await asyncio.sleep(0.8)
+                                    await asyncio.sleep(0.7)
                                     continue
 
                                 st_code = info.get("status")
                                 cur_url = str(info.get("url", ""))
+                                dom_now = int(info.get("dom_nodes", 0) or 0)
+                                page_dropped = int(info.get("shield_dropped", 0) or 0)
+                                NODE_STATE["dom_nodes"] = dom_now
+                                NODE_STATE["shield_dropped"] = shield_total_offset + page_dropped
                                 wanted_tid = extract_thread_id(NODE_STATE.get("gc_link", ""))
 
                                 if "/direct/t/" in cur_url:
                                     NODE_STATE["last_gc_url"] = cur_url
 
                                 if st_code == "login_required":
+                                    if shield_armed:
+                                        await cdp.set_ws_shield_active(False)
+                                        shield_armed = False
                                     if lite_enabled:
                                         await cdp.set_lite_network(False)
                                         lite_enabled = False
                                     cached_box = None
+                                    consecutive_timeouts = 0
+                                    no_textbox_streak = 0
                                     NODE_STATE["last_error"] = "Instagram login required in Chromium (open VNC & login)."
+                                    if not BROWSER_STATE["vnc_active"]:
+                                        await action_set_vnc(True, manual=True)
                                     now_a = time.monotonic()
                                     if now_a - NODE_STATE.get("last_alert_ts", 0.0) >= 60.0:
                                         NODE_STATE["last_alert_ts"] = now_a
@@ -1174,15 +1737,25 @@ async def cdp_web_sender_worker() -> None:
                                 if wanted_tid and f"/direct/t/{wanted_tid}" not in cur_url:
                                     if nav_attempted_for != wanted_tid or st_code == "no_textbox":
                                         nav_attempted_for = wanted_tid
+                                        if shield_armed:
+                                            await cdp.set_ws_shield_active(False)
+                                            shield_armed = False
+                                        if lite_enabled:
+                                            await cdp.set_lite_network(False)
+                                            lite_enabled = False
                                         target_url = f"https://www.instagram.com/direct/t/{wanted_tid}/"
                                         await cdp.navigate(target_url)
-                                        await wait_for_textbox_ready(cdp, timeout_sec=12.0)
+                                        await wait_for_textbox_ready(cdp, textbox_only=want_tb_only, timeout_sec=16.0)
                                         cached_box = None
+                                        baseline_dom = 0
+                                        no_textbox_streak = 0
                                         continue
 
                                 if st_code == "rate_limited":
                                     detail = str(info.get("detail", "Instagram Web rate limit"))
                                     NODE_STATE["error_count"] += 1
+                                    consecutive_timeouts = 0
+                                    no_textbox_streak = 0
                                     NODE_STATE["last_error"] = f"Web Limit: {detail[:120]}"
                                     cooldown = prof["cooldown"]
                                     now_a = time.monotonic()
@@ -1199,18 +1772,75 @@ async def cdp_web_sender_worker() -> None:
 
                                 if st_code != "ready":
                                     cached_box = None
-                                    NODE_STATE["last_error"] = "DM textbox not visible. Open GC in VNC or set GC Link."
-                                    await asyncio.sleep(1.5)
+                                    no_textbox_streak += 1
+                                    NODE_STATE["last_error"] = (
+                                        f"Waiting for DM textbox ({no_textbox_streak}/{MAX_NO_TEXTBOX_STREAK})..."
+                                    )
+                                    if no_textbox_streak >= MAX_NO_TEXTBOX_STREAK:
+                                        no_textbox_streak = 0
+                                        NODE_STATE["reload_count"] += 1
+                                        NODE_STATE["last_error"] = "Skeleton stuck — unblocking & reloading GC..."
+                                        if shield_armed:
+                                            await cdp.set_ws_shield_active(False)
+                                            shield_armed = False
+                                        if lite_enabled:
+                                            await cdp.set_lite_network(False)
+                                            lite_enabled = False
+                                        try:
+                                            await cdp.evaluate(JS_RESTORE_PAGE, timeout=3.0)
+                                        except Exception:
+                                            pass
+                                        rec_url = (
+                                            f"https://www.instagram.com/direct/t/{wanted_tid}/"
+                                            if wanted_tid
+                                            else (NODE_STATE.get("last_gc_url") or "")
+                                        )
+                                        if rec_url:
+                                            await cdp.navigate(rec_url)
+                                        else:
+                                            await cdp.reload(ignore_cache=False)
+                                        await wait_for_textbox_ready(cdp, textbox_only=want_tb_only, timeout_sec=16.0)
+                                    else:
+                                        await asyncio.sleep(1.5)
                                     continue
+
+                                # If WS Spam Shield isn't hooked yet (tab was opened before worker attached),
+                                # do ONE quick cached reload so addScriptToEvaluateOnNewDocument wraps WebSocket cleanly.
+                                if want_shield and not info.get("shield_installed") and not shield_reload_done:
+                                    shield_reload_done = True
+                                    NODE_STATE["last_error"] = "Arming Incoming WS Spam Shield..."
+                                    await cdp.reload(ignore_cache=False)
+                                    await wait_for_textbox_ready(cdp, textbox_only=want_tb_only, timeout_sec=16.0)
+                                    NODE_STATE["last_error"] = None
+                                    cached_box = None
+                                    continue
+
+                                # Textbox is live & ready!
+                                no_textbox_streak = 0
+                                if baseline_dom == 0 and dom_now > 0:
+                                    baseline_dom = dom_now
 
                                 want_lite = bool(NODE_STATE.get("lite_media_block", True))
                                 if want_lite != lite_enabled:
                                     await cdp.set_lite_network(want_lite)
                                     lite_enabled = want_lite
 
+                                # Arm/Disarm Incoming WebSocket Spam Shield once chat is hydrated
+                                if want_shield != shield_armed:
+                                    await cdp.set_ws_shield_active(want_shield)
+                                    shield_armed = want_shield
+
+                                if (
+                                    AUTO_SLEEP_VNC_ON_SEND
+                                    and BROWSER_STATE["vnc_active"]
+                                    and time.monotonic() >= RUNTIME.get("vnc_manual_wake_until", 0.0)
+                                ):
+                                    await action_set_vnc(False, manual=False)
+
                                 cached_box = (float(info["x"]), float(info["y"]))
                                 await cdp.click_point(cached_box[0], cached_box[1])
-                                inspect_countdown = 10
+                                inspect_countdown = 24
+                                fast_streak = 0
 
                             step = NODE_STATE["step_counter"]
                             NODE_STATE["step_counter"] += 1
@@ -1222,57 +1852,94 @@ async def cdp_web_sender_worker() -> None:
                                 last_emoji=last_emoji,
                             )
 
-                            paste_res = await cdp.evaluate(_js_fast_paste(payload_text))
-                            if not isinstance(paste_res, dict) or not paste_res.get("ok"):
-                                cached_box = None
-                                inspect_countdown = 0
-                                continue
+                            # Zero-Wait Fast Burst for 11 out of 12 messages (1 single pipelined CDP RTT!)
+                            # Full verified send on the first msg and every VERIFY_EVERY_N_MSGS to guarantee delivery.
+                            if fast_streak > 0 and (fast_streak % VERIFY_EVERY_N_MSGS) != 0:
+                                await cdp.paste_and_send_fast_burst(payload_text)
+                            else:
+                                pasted_len = await cdp.evaluate(_js_call_paste(payload_text), timeout=5.5)
+                                if pasted_len is None or pasted_len == -1:
+                                    cached_box = None
+                                    inspect_countdown = 0
+                                    fast_streak = 0
+                                    continue
 
-                            if int(paste_res.get("len", 0)) == 0:
-                                await cdp.click_point(cached_box[0], cached_box[1])
-                                await cdp.insert_text(payload_text)
-                                await asyncio.sleep(0.02)
+                                if pasted_len == 0:
+                                    await cdp.click_point(cached_box[0], cached_box[1])
+                                    await cdp.insert_text(payload_text)
+                                    await asyncio.sleep(0.015)
 
-                            await cdp.press_enter()
-                            await asyncio.sleep(0.04)
+                                await cdp.press_enter()
+                                await asyncio.sleep(0.025)
 
-                            check = await cdp.evaluate(JS_FAST_CHECK_SEND)
-                            if isinstance(check, dict) and not check.get("cleared", True):
-                                if "sendX" in check and "sendY" in check:
-                                    await cdp.click_point(float(check["sendX"]), float(check["sendY"]))
-                                else:
+                                chk = await cdp.evaluate(JS_CALL_CHECK_SEND, timeout=5.5)
+                                if isinstance(chk, list) and len(chk) == 2:
+                                    await cdp.click_point(float(chk[0]), float(chk[1]))
+                                    await asyncio.sleep(0.025)
+                                elif chk == 1:
                                     await cdp.press_enter()
-                                await asyncio.sleep(0.04)
+                                    await asyncio.sleep(0.025)
 
                             NODE_STATE["sent_count"] += 1
                             burst_count += 1
                             msgs_since_reload += 1
                             inspect_countdown -= 1
+                            fast_streak += 1
+                            consecutive_timeouts = 0
                             NODE_STATE["last_error"] = None
 
-                            if msgs_since_reload % 15 == 0:
+                            if msgs_since_reload % 20 == 0:
                                 await cdp.force_v8_gc()
                             if NODE_STATE["sent_count"] % 100 == 0:
                                 save_state_to_disk()
                             if NODE_STATE["sent_count"] % 250 == 0:
                                 _trim_memory()
 
-                            jitter = prof["delay"] * random.uniform(0.85, 1.2)
-                            await asyncio.sleep(max(0.04, jitter))
+                            jitter = prof["delay"] * random.uniform(0.85, 1.15)
+                            await asyncio.sleep(max(0.02, jitter))
 
+                        if shield_armed:
+                            await cdp.set_ws_shield_active(False)
                         if lite_enabled:
                             await cdp.set_lite_network(False)
+                        try:
+                            await cdp.evaluate(JS_RESTORE_PAGE, timeout=4.0)
+                        except Exception:
+                            pass
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 NODE_STATE["error_count"] += 1
-                NODE_STATE["last_error"] = f"Auto-recovering: {repr(exc)[:110]}"
-                logger.warning("[CDP] Crash/disconnect, auto-recovering: %s", exc)
-                need_recovery_reload = True
-                msgs_since_reload = 0
-                burst_count = 0
-                await asyncio.sleep(1.5)
+                consecutive_timeouts += 1
+                err_repr = repr(exc)
+                logger.warning(
+                    "[CDP] Error (%s/%s): %s",
+                    consecutive_timeouts,
+                    MAX_CONSECUTIVE_TIMEOUTS,
+                    exc,
+                )
+
+                if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
+                    consecutive_timeouts = 0
+                    need_recovery_reload = False
+                    msgs_since_reload = 0
+                    burst_count = 0
+                    keep_vnc = bool(BROWSER_STATE["vnc_active"]) and not AUTO_SLEEP_VNC_ON_SEND
+                    NODE_STATE["last_error"] = (
+                        f"3x Freeze ({err_repr[:45]}) — auto-restarting Chrome..."
+                    )
+                    await action_hard_restart_chrome(keep_vnc=keep_vnc)
+                    await wait_for_cdp_ready(20.0)
+                    await asyncio.sleep(1.2)
+                else:
+                    NODE_STATE["last_error"] = (
+                        f"Auto-recovering ({consecutive_timeouts}/{MAX_CONSECUTIVE_TIMEOUTS}): {err_repr[:85]}"
+                    )
+                    need_recovery_reload = True
+                    msgs_since_reload = 0
+                    burst_count = 0
+                    await asyncio.sleep(1.2)
     except asyncio.CancelledError:
         pass
 
@@ -1316,7 +1983,7 @@ async def build_status_dict() -> dict:
     live_tab = await get_live_browser_url()
     return {
         "ok": True,
-        "version": "19.3",
+        "version": "19.7",
         "node_name": NODE_NAME,
         "running": bool(NODE_STATE["running"]),
         "browser_active": bool(BROWSER_STATE["active"]),
@@ -1329,8 +1996,13 @@ async def build_status_dict() -> dict:
         "speed_profile": NODE_STATE["speed_profile"],
         "reload_every": int(NODE_STATE["reload_every"]),
         "lite_media_block": bool(NODE_STATE["lite_media_block"]),
+        "textbox_only_mode": bool(NODE_STATE["textbox_only_mode"]),
+        "spam_shield": bool(NODE_STATE["spam_shield"]),
+        "shield_dropped": int(NODE_STATE.get("shield_dropped", 0)),
         "sent_count": int(NODE_STATE["sent_count"]),
         "reload_count": int(NODE_STATE["reload_count"]),
+        "chrome_restart_count": int(NODE_STATE["chrome_restart_count"]),
+        "dom_nodes": int(NODE_STATE.get("dom_nodes", 0)),
         "error_count": int(NODE_STATE["error_count"]),
         "speed_mps": speed_mps,
         "ram": get_container_ram_str(),
@@ -1342,7 +2014,7 @@ async def build_status_dict() -> dict:
 
 async def web_home(request: web.Request) -> web.Response:
     if "application/json" in request.headers.get("Accept", ""):
-        return web.json_response({"ok": True, "version": "19.3", "node_name": NODE_NAME})
+        return web.json_response({"ok": True, "version": "19.7", "node_name": NODE_NAME})
 
     if BROWSER_STATE["booting"]:
         chrome_lbl = "BOOTING..."
@@ -1355,13 +2027,14 @@ async def web_home(request: web.Request) -> web.Response:
         chrome_color = "#ff2a4b"
 
     engine_lbl = "RUNNING" if NODE_STATE["running"] else "STOPPED"
+    shield_lbl = f"ON ({NODE_STATE.get('shield_dropped', 0)} blocked)" if NODE_STATE.get("spam_shield", True) else "OFF"
     ram = html.escape(get_container_ram_str())
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{html.escape(NODE_NAME)} — v19.3</title>
+<title>{html.escape(NODE_NAME)} — v19.7</title>
 <style>
   body{{margin:0;background:#08080c;color:#f3f4f8;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}}
   .card{{max-width:420px;width:100%;background:#111118;border:1px solid #262636;border-radius:16px;padding:22px;text-align:center}}
@@ -1378,12 +2051,14 @@ async def web_home(request: web.Request) -> web.Response:
 <body>
   <div class="card">
     <h1>{html.escape(NODE_NAME)}</h1>
-    <div class="sub">v19.3 Hardcoded Engine — Online</div>
+    <div class="sub">v19.7 Spam-Shield + Zero-Wait Burst Engine — Online</div>
     <div class="grid">
       <div class="box"><span>Chrome</span><b style="color:{chrome_color}">{chrome_lbl}</b></div>
       <div class="box"><span>Sender</span><b>{engine_lbl}</b></div>
       <div class="box"><span>Sent</span><b>{NODE_STATE['sent_count']}</b></div>
-      <div class="box"><span>RAM</span><b>{ram}</b></div>
+      <div class="box"><span>RAM (Active)</span><b>{ram}</b></div>
+      <div class="box"><span>WS Spam Shield</span><b style="color:#16db65">{shield_lbl}</b></div>
+      <div class="box"><span>DOM / Restarts</span><b>{NODE_STATE.get('dom_nodes', 0)} / {NODE_STATE['chrome_restart_count']}</b></div>
     </div>
     <a class="btn" href="/vnc.html?resize=scale&wake=1">Open Chrome VNC</a>
     <a class="btn sec" href="/api/health">API Health (JSON)</a>
@@ -1397,11 +2072,16 @@ async def api_health(request: web.Request) -> web.Response:
     return web.json_response(
         {
             "ok": True,
-            "version": "19.3",
+            "version": "19.7",
             "node_name": NODE_NAME,
             "browser_active": bool(BROWSER_STATE["active"]),
             "browser_booting": bool(BROWSER_STATE["booting"]),
             "vnc_active": bool(BROWSER_STATE["vnc_active"]),
+            "textbox_only_mode": bool(NODE_STATE["textbox_only_mode"]),
+            "spam_shield": bool(NODE_STATE["spam_shield"]),
+            "shield_dropped": int(NODE_STATE.get("shield_dropped", 0)),
+            "dom_nodes": int(NODE_STATE.get("dom_nodes", 0)),
+            "chrome_restart_count": int(NODE_STATE["chrome_restart_count"]),
         }
     )
 
@@ -1446,6 +2126,10 @@ async def api_config(request: web.Request) -> web.Response:
             pass
     if "lite_media_block" in body:
         NODE_STATE["lite_media_block"] = bool(body["lite_media_block"])
+    if "textbox_only_mode" in body:
+        NODE_STATE["textbox_only_mode"] = bool(body["textbox_only_mode"])
+    if "spam_shield" in body:
+        NODE_STATE["spam_shield"] = bool(body["spam_shield"])
 
     save_state_to_disk()
     return web.json_response(await build_status_dict())
@@ -1464,12 +2148,24 @@ async def api_action(request: web.Request) -> web.Response:
         res = await action_start_rdp(notify_tg=False)
     elif act == "stop_rdp":
         res = await action_stop_rdp()
+    elif act == "restart_chrome":
+        res = await action_hard_restart_chrome(keep_vnc=bool(BROWSER_STATE["vnc_active"]))
     elif act == "vnc_on":
-        res = await action_set_vnc(True)
+        res = await action_set_vnc(True, manual=True)
     elif act == "vnc_off":
-        res = await action_set_vnc(False)
+        res = await action_set_vnc(False, manual=False)
     elif act == "toggle_vnc":
-        res = await action_set_vnc(not BROWSER_STATE["vnc_active"])
+        res = await action_set_vnc(not BROWSER_STATE["vnc_active"], manual=not BROWSER_STATE["vnc_active"])
+    elif act == "toggle_textbox_only":
+        NODE_STATE["textbox_only_mode"] = not bool(NODE_STATE["textbox_only_mode"])
+        save_state_to_disk()
+        if not NODE_STATE["textbox_only_mode"]:
+            await _restore_browser_ui_on_stop()
+        res = {"ok": True, "textbox_only_mode": NODE_STATE["textbox_only_mode"]}
+    elif act == "toggle_spam_shield":
+        NODE_STATE["spam_shield"] = not bool(NODE_STATE["spam_shield"])
+        save_state_to_disk()
+        res = {"ok": True, "spam_shield": NODE_STATE["spam_shield"]}
     elif act == "start_sender":
         res = await action_start_sender()
     elif act == "stop_sender":
@@ -1480,6 +2176,8 @@ async def api_action(request: web.Request) -> web.Response:
         NODE_STATE["sent_count"] = 0
         NODE_STATE["error_count"] = 0
         NODE_STATE["reload_count"] = 0
+        NODE_STATE["chrome_restart_count"] = 0
+        NODE_STATE["shield_dropped"] = 0
         NODE_STATE["start_ts"] = time.monotonic()
         save_state_to_disk()
         res = {"ok": True}
@@ -1508,7 +2206,6 @@ async def api_screenshot(request: web.Request) -> web.Response:
         )
     except Exception as exc:
         return web.json_response({"ok": False, "error": repr(exc)[:200]}, status=500)
-
 
 
 # ==================== CLOUD VAULT STORAGE (/data/fleet_vault.json) ====================
@@ -1605,18 +2302,17 @@ def _booting_html(title: str, msg: str, auto_reload_sec: int = 3) -> web.Respons
 
 
 async def proxy_novnc(request: web.Request) -> web.StreamResponse:
-    """Proxies noVNC HTTP + WebSocket (/websockify) from 127.0.0.1:6080 with auto-wake & self-healing."""
     is_vnc_entry = request.path in ("/vnc.html", "/vnc_lite.html")
     want_wake = request.query.get("wake") == "1"
 
     if is_vnc_entry and (want_wake or not BROWSER_STATE["active"]):
         if not BROWSER_STATE["active"] and not BROWSER_STATE["booting"]:
-            asyncio.create_task(action_start_rdp(notify_tg=False))
+            asyncio.create_task(action_start_rdp(notify_tg=False, with_vnc=True))
             return _booting_html("Starting Chrome & VNC...", "Chrome + noVNC start ho raha hai. 3 second mein khud open ho jayega.", 3)
         if BROWSER_STATE["booting"]:
             return _booting_html("Booting Chrome & VNC...", "Chrome ready ho raha hai... 2 second mein auto-refresh hoga.", 2)
         if BROWSER_STATE["active"] and not BROWSER_STATE["vnc_active"] and want_wake:
-            await action_set_vnc(True)
+            await action_set_vnc(True, manual=True)
 
     if BROWSER_STATE["booting"]:
         return _booting_html("Booting Chrome & VNC...", "Please wait 2 seconds...", 2)
@@ -1624,12 +2320,12 @@ async def proxy_novnc(request: web.Request) -> web.StreamResponse:
     if not BROWSER_STATE["active"] or not BROWSER_STATE["vnc_active"]:
         return _booting_html(
             "VNC is Sleeping (Low-RAM Mode)",
-            "Chrome background mein chal raha hai ya OFF hai. Neeche button dabao ya Netlify Dashboard se Wake VNC karo.",
+            "Chrome background mein full speed se chal raha hai. Neeche button dabao ya Netlify Dashboard se Wake VNC karo.",
             0,
         )
 
     if not _is_tcp_open("127.0.0.1", NOVNC_INTERNAL_PORT, 0.25):
-        await action_set_vnc(True)
+        await action_set_vnc(True, manual=True)
         if not _is_tcp_open("127.0.0.1", NOVNC_INTERNAL_PORT, 0.4):
             return _booting_html("Restarting noVNC...", "Internal noVNC restart ho raha hai. 2 second mein khul jayega.", 2)
 
@@ -1731,9 +2427,10 @@ if HAS_TELEGRAM:
         pack_name = NODE_STATE.get("message_pack", "Attack")
         spam_mode = NODE_STATE.get("spam_mode", "custom_list")
         speed_profile = NODE_STATE.get("speed_profile", "Fast Safe")
-        reload_every = int(NODE_STATE.get("reload_every", 45))
+        reload_every = int(NODE_STATE.get("reload_every", 70))
         reload_label = f"{reload_every} msgs" if reload_every > 0 else "OFF"
         lite_label = "ON" if NODE_STATE.get("lite_media_block", True) else "OFF"
+        shield_label = "ON" if NODE_STATE.get("spam_shield", True) else "OFF"
 
         toggle_button = (
             InlineKeyboardButton("Stop Engine", callback_data="stop_task")
@@ -1771,15 +2468,18 @@ if HAS_TELEGRAM:
                     InlineKeyboardButton(f"Auto-Reload: {reload_label}", callback_data="cycle_reload"),
                 ],
                 [
+                    InlineKeyboardButton(f"WS Shield: {shield_label}", callback_data="toggle_shield"),
                     InlineKeyboardButton(f"Lite Media: {lite_label}", callback_data="toggle_lite"),
-                    InlineKeyboardButton("Refresh Panel", callback_data="refresh_panel"),
                 ],
-                [toggle_button],
+                [
+                    InlineKeyboardButton("Refresh Panel", callback_data="refresh_panel"),
+                    toggle_button,
+                ],
             ]
         )
 
     def format_panel_text(live_tab: str = "") -> str:
-        status_text = "RUNNING (Low-RAM CDP)" if NODE_STATE["running"] else "STOPPED"
+        status_text = "RUNNING (Spam-Shield Burst)" if NODE_STATE["running"] else "STOPPED"
         if BROWSER_STATE["booting"]:
             browser_text = "BOOTING..."
         elif BROWSER_STATE["active"]:
@@ -1792,8 +2492,8 @@ if HAS_TELEGRAM:
         if len(gc_display) > 46 and gc_display != "Current Tab":
             gc_display = gc_display[:43] + "..."
 
-        reload_every = int(NODE_STATE.get("reload_every", 45))
-        reload_txt = f"Every {reload_every} msgs" if reload_every > 0 else "Crash-Only"
+        reload_every = int(NODE_STATE.get("reload_every", 70))
+        reload_txt = f"~{reload_every} msgs (staggered)" if reload_every > 0 else "Crash-Only"
         speed_str = "0.00 msg/s"
         if NODE_STATE["running"] and NODE_STATE.get("start_ts", 0.0) > 0:
             elapsed = max(0.5, time.monotonic() - NODE_STATE["start_ts"])
@@ -1801,10 +2501,10 @@ if HAS_TELEGRAM:
 
         stats = (
             f"<b>Sent:</b> <code>{NODE_STATE['sent_count']}</code> | "
-            f"<b>Reloads:</b> <code>{NODE_STATE['reload_count']}</code> | "
-            f"<b>Speed:</b> <code>{speed_str}</code>\n"
+            f"<b>Shield Blocked:</b> <code>{NODE_STATE.get('shield_dropped', 0)}</code>\n"
+            f"<b>Speed:</b> <code>{speed_str}</code> | "
             f"<b>RAM:</b> <code>{html.escape(get_container_ram_str())}</code> | "
-            f"<b>Errors:</b> <code>{NODE_STATE['error_count']}</code>"
+            f"<b>Rel:</b> <code>{NODE_STATE['reload_count']}</code>"
         )
         if live_tab and live_tab != "OFF":
             stats += f"\n<b>Active Tab:</b> <code>{html.escape(live_tab)}</code>"
@@ -1812,7 +2512,7 @@ if HAS_TELEGRAM:
             stats += f"\n<b>Note:</b> <code>{html.escape(str(NODE_STATE['last_error']))}</code>"
 
         return (
-            f"<b>Ishaxann Node Panel (v19.3 — {html.escape(NODE_NAME)})</b>\n\n"
+            f"<b>Ishaxann Node Panel (v19.7 — {html.escape(NODE_NAME)})</b>\n\n"
             f"<b>Engine:</b> <code>{status_text}</code> | <b>Browser:</b> <code>{browser_text}</code>\n"
             f"<b>Pack:</b> <code>{html.escape(NODE_STATE['message_pack'])}</code> | "
             f"<b>Mode:</b> <code>{html.escape(NODE_STATE['spam_mode'])}</code>\n"
@@ -1821,7 +2521,7 @@ if HAS_TELEGRAM:
             f"<b>GC:</b> <code>{html.escape(gc_display)}</code>\n"
             f"<b>Target:</b> <code>{html.escape(NODE_STATE['target'])}</code>\n"
             f"{stats}\n\n"
-            "<i>Synced live with Netlify Web Dashboard API.</i>"
+            "<i>Incoming WS Spam Shield + Zero-Wait 1-RTT Burst + Staggered Reload.</i>"
         )
 
     async def safe_edit_panel(query) -> None:
@@ -1865,7 +2565,7 @@ if HAS_TELEGRAM:
 
         act = query.data
         if act == "start_rdp":
-            await query.answer("Launching Low-RAM Chrome RDP...")
+            await query.answer("Launching Combat-Ready Chrome RDP...")
             asyncio.create_task(action_start_rdp(notify_tg=True))
             await asyncio.sleep(0.3)
             await safe_edit_panel(query)
@@ -1875,7 +2575,7 @@ if HAS_TELEGRAM:
             await safe_edit_panel(query)
         elif act == "toggle_vnc":
             await query.answer("Toggling VNC...")
-            await action_set_vnc(not BROWSER_STATE["vnc_active"])
+            await action_set_vnc(not BROWSER_STATE["vnc_active"], manual=not BROWSER_STATE["vnc_active"])
             await safe_edit_panel(query)
         elif act == "reload_tab_now":
             await query.answer("Reloading tab...")
@@ -1927,6 +2627,11 @@ if HAS_TELEGRAM:
             NODE_STATE["reload_every"] = RELOAD_EVERY_OPTIONS[(RELOAD_EVERY_OPTIONS.index(cur) + 1) % len(RELOAD_EVERY_OPTIONS)]
             save_state_to_disk()
             await query.answer(f"Auto-Reload: {NODE_STATE['reload_every']}")
+            await safe_edit_panel(query)
+        elif act == "toggle_shield":
+            NODE_STATE["spam_shield"] = not NODE_STATE["spam_shield"]
+            save_state_to_disk()
+            await query.answer(f"WS Spam Shield: {'ON' if NODE_STATE['spam_shield'] else 'OFF'}")
             await safe_edit_panel(query)
         elif act == "toggle_lite":
             NODE_STATE["lite_media_block"] = not NODE_STATE["lite_media_block"]
@@ -1999,11 +2704,11 @@ async def _boot_background_services() -> None:
     await asyncio.sleep(0.5)
     should_boot_chrome = bool(NODE_STATE.get("rdp_mode") or NODE_STATE.get("running") or AUTO_START_CHROME)
     if should_boot_chrome:
-        logger.info("[AUTO] Booting Low-RAM Chrome + VNC in background...")
-        await action_start_rdp(notify_tg=False)
+        logger.info("[AUTO] Booting Ultra-Light Chrome + VNC in background...")
+        await action_start_rdp(notify_tg=False, with_vnc=True)
         await wait_for_cdp_ready(20.0)
     if NODE_STATE.get("running") and NODE_STATE.get("target") != "Not Set":
-        logger.info("[AUTO] Resuming Low-RAM Turbo CDP Sender...")
+        logger.info("[AUTO] Resuming v19.7 Spam-Shield Burst CDP Sender...")
         NODE_STATE["start_ts"] = time.monotonic()
         RUNTIME["worker_task"] = asyncio.create_task(cdp_web_sender_worker())
 
@@ -2079,7 +2784,7 @@ async def run_node() -> None:
 
 
 def main() -> None:
-    logger.info("Starting v19.3 Hardcoded Engine (%s) on PORT=%s...", NODE_NAME, PORT)
+    logger.info("Starting v19.7 Spam-Shield + Zero-Wait Burst Engine (%s) on PORT=%s...", NODE_NAME, PORT)
     asyncio.run(run_node())
 
 
