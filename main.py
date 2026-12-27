@@ -1,11 +1,92 @@
 import os
+import sys
 
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+# ==================== CRASH-SAFE OTA BOOTLOADER (/data/ota_main.py) ====================
+def _maybe_exec_ota_script() -> None:
+    """
+    If an OTA-updated script exists on Railway persistent volume (/data/ota_main.py),
+    validate it and exec into it automatically — even across container restarts.
+    Auto-rolls back after 3 consecutive boot crashes so a node can NEVER be bricked.
+    """
+    import json as _json
+    import shutil as _shutil
+    import time as _time
+    from pathlib import Path as _Path
+
+    cur_file = os.path.abspath(__file__)
+    if not os.environ.get("ISHAXANN_BASE_SCRIPT"):
+        os.environ["ISHAXANN_BASE_SCRIPT"] = cur_file
+
+    data_dir = _Path(
+        "/data" if os.path.isdir("/data") and os.access("/data", os.W_OK) else str(_Path(cur_file).resolve().parent)
+    ).resolve()
+    ota_file = data_dir / "ota_main.py"
+    bak_file = data_dir / "ota_main.py.bak"
+    guard_file = data_dir / "ota_boot_guard.json"
+
+    if os.path.abspath(str(ota_file)) == cur_file:
+        return
+    if not ota_file.exists():
+        return
+
+    failures = 0
+    if guard_file.exists():
+        try:
+            g = _json.loads(guard_file.read_text(encoding="utf-8"))
+            failures = int(g.get("failures", 0) or 0)
+        except Exception:
+            failures = 0
+
+    if failures >= 3:
+        print("[OTA-GUARD] Detected 3 consecutive OTA boot failures — rolling back!", flush=True)
+        try:
+            if bak_file.exists():
+                _shutil.copy2(bak_file, ota_file)
+                guard_file.write_text(_json.dumps({"failures": 0, "ts": int(_time.time())}), encoding="utf-8")
+            else:
+                ota_file.rename(data_dir / "ota_main.py.failed")
+                guard_file.unlink(missing_ok=True)
+                return
+        except Exception:
+            return
+
+    try:
+        code_txt = ota_file.read_text(encoding="utf-8")
+        if not code_txt.strip():
+            return
+        compile(code_txt, str(ota_file), "exec")
+    except Exception as exc:
+        print(f"[OTA-GUARD] Invalid OTA script ({exc}) — falling back to base main.py", flush=True)
+        try:
+            if bak_file.exists():
+                _shutil.copy2(bak_file, ota_file)
+            else:
+                ota_file.rename(data_dir / "ota_main.py.bad")
+        except Exception:
+            pass
+        return
+
+    try:
+        guard_file.write_text(_json.dumps({"failures": failures + 1, "ts": int(_time.time())}), encoding="utf-8")
+    except Exception:
+        pass
+
+    print(f"[OTA-BOOT] Handing off to persistent OTA script: {ota_file}", flush=True)
+    os.execv(sys.executable, [sys.executable, str(ota_file)])
+
+
+_maybe_exec_ota_script()
+# ======================================================================================
+
 
 import asyncio
 import base64
 import ctypes
+import ast
 import gc
+import hashlib
 import html
 import io
 import json
@@ -70,6 +151,10 @@ DATA_DIR = Path(
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / "node_state_v19.json"
 VAULT_FILE = DATA_DIR / "fleet_vault.json"
+CUSTOM_MESSAGES_FILE = DATA_DIR / "custom_messages.json"
+OTA_SCRIPT_FILE = DATA_DIR / "ota_main.py"
+OTA_BACKUP_FILE = DATA_DIR / "ota_main.py.bak"
+OTA_BOOT_GUARD_FILE = DATA_DIR / "ota_boot_guard.json"
 LEGACY_STATE_FILE = DATA_DIR / "panel_state_v18_5.json"
 
 # Persistent Chrome profile on Railway Volume (/data/chrome-profile) for VPN + IG Login
@@ -146,7 +231,7 @@ MESSAGE_PACKS = {
     "Original": [CUSTOM_SPAM_TEXT],
     "All Mix": ATTACK_PACK + NEWGEN_PACK + TIMER_PACK + [CUSTOM_SPAM_TEXT],
 }
-PACK_ORDER = ("Attack", "NewGen", "Timer", "Original", "All Mix")
+PACK_ORDER = ("Attack", "NewGen", "Timer", "Original", "All Mix", "Custom File")
 
 EMBEDDED_SPAM_EMOJIS = [
     "❤️", "🧡", "💛", "💚", "💙", "💜", "🩷", "🩵", "🤍", "🖤", "🩶",
@@ -181,6 +266,8 @@ NODE_STATE: dict = {
     "last_gc_url": "",
     "target": "Not Set",
     "message_pack": "Attack",
+    "custom_filename": "",
+    "custom_messages": [],
     "spam_mode": "custom_list",
     "speed_profile": "Fast Safe",
     "reload_every": 70,
@@ -211,6 +298,9 @@ RUNTIME = {
     "rdp_lock": None,
     "vnc_manual_wake_until": 0.0,
     "recent_send_ts": deque(maxlen=400),  # Rolling 10s real confirmed send timestamps
+    "stop_event": None,
+    "ota_restart_requested": False,
+    "ota_target_script": "",
 }
 
 BROWSER_STATE = {
@@ -368,6 +458,7 @@ def save_state_to_disk() -> None:
 
 
 def load_state_from_disk() -> None:
+    load_custom_messages_from_disk()
     if STATE_FILE.exists():
         try:
             saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -396,7 +487,7 @@ def _apply_loaded_dict(saved: dict) -> None:
     if profile not in SPEED_PROFILES:
         profile = "Fast Safe"
     pack = saved.get("message_pack", "Attack")
-    if pack not in MESSAGE_PACKS:
+    if pack not in MESSAGE_PACKS and pack != "Custom File":
         pack = "Attack"
     try:
         reload_every = int(saved.get("reload_every", 70))
@@ -408,7 +499,7 @@ def _apply_loaded_dict(saved: dict) -> None:
     if mode not in SPAM_MODES:
         mode = "custom_list"
 
-    # Force spam_shield back to safe default (False) on v19.8 upgrade so v19.7 saved state doesn't keep it stuck ON
+    # Force spam_shield back to safe default (False) on v20.0 upgrade so v19.7 saved state doesn't keep it stuck ON
     NODE_STATE.update(
         {
             "gc_link": saved.get("gc_link", "Current Tab"),
@@ -431,6 +522,50 @@ def _apply_loaded_dict(saved: dict) -> None:
             "notify_chat_id": saved.get("notify_chat_id"),
         }
     )
+
+
+
+
+def _parse_uploaded_messages(raw_text: str, split_mode: str = "lines") -> list[str]:
+    text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+    if split_mode == "blocks":
+        chunks = re.split(r"\n\s*---+\s*\n", text)
+    elif split_mode == "paragraphs":
+        chunks = re.split(r"\n\s*\n+", text)
+    else:
+        chunks = text.split("\n")
+    cleaned = [c.strip() for c in chunks if c and c.strip()]
+    return cleaned[:2000]
+
+
+def save_custom_messages_to_disk(filename: str, messages: list[str]) -> None:
+    try:
+        payload = {
+            "filename": str(filename or "uploaded.txt")[:120],
+            "messages": [str(m) for m in messages[:2000] if str(m).strip()],
+            "updated_at": int(time.time()),
+        }
+        tmp = CUSTOM_MESSAGES_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(CUSTOM_MESSAGES_FILE)
+    except Exception as exc:
+        logger.warning("Failed to save custom messages: %s", exc)
+
+
+def load_custom_messages_from_disk() -> None:
+    if not CUSTOM_MESSAGES_FILE.exists():
+        return
+    try:
+        data = json.loads(CUSTOM_MESSAGES_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            msgs = data.get("messages", [])
+            if isinstance(msgs, list):
+                NODE_STATE["custom_messages"] = [str(m).strip() for m in msgs if str(m).strip()][:2000]
+                NODE_STATE["custom_filename"] = str(data.get("filename", "") or "")
+    except Exception as exc:
+        logger.warning("Failed to load custom messages: %s", exc)
 
 
 # ==================== ULTRA-LIGHT CHROMIUM + DETACHABLE VNC STACK ====================
@@ -1294,7 +1429,10 @@ def build_next_spam_message(
     emoji_1 = random.choice(possible_emojis if possible_emojis else EMBEDDED_SPAM_EMOJIS)
     emoji_2 = random.choice(EMBEDDED_SPAM_EMOJIS)
 
-    pack_lines = MESSAGE_PACKS.get(pack_name, ATTACK_PACK)
+    if pack_name == "Custom File" and NODE_STATE.get("custom_messages"):
+        pack_lines = NODE_STATE["custom_messages"]
+    else:
+        pack_lines = MESSAGE_PACKS.get(pack_name, ATTACK_PACK)
     line_item = pack_lines[step % len(pack_lines)]
     line_item = line_item.replace("{targer}", "{target}")
     clean_target = (
@@ -1363,7 +1501,7 @@ async def action_start_rdp(notify_tg: bool = False, with_vnc: bool = True) -> di
             BROWSER_STATE["booting"] = False
             if notify_tg:
                 await _notify_tg(
-                    f"<b>Verified Fast Chrome (v19.8) LIVE!</b>\n"
+                    f"<b>Verified Fast Chrome (v20.0) LIVE!</b>\n"
                     f"<b>VNC Path:</b> <code>/vnc.html?resize=scale</code>\n"
                     f"<b>VNC Pass:</b> <code>{html.escape(VNC_PASS)}</code>"
                 )
@@ -1505,7 +1643,10 @@ async def _restore_browser_ui_on_stop() -> None:
 
 
 async def action_start_sender() -> dict:
-    if NODE_STATE["target"] == "Not Set" or not str(NODE_STATE["target"]).strip():
+    if NODE_STATE.get("message_pack") == "Custom File":
+        if not NODE_STATE.get("custom_messages"):
+            return {"ok": False, "error": "Upload a message file first!"}
+    elif NODE_STATE["target"] == "Not Set" or not str(NODE_STATE["target"]).strip():
         return {"ok": False, "error": "Set Target first!"}
     if NODE_STATE["running"] and RUNTIME.get("worker_task") and not RUNTIME["worker_task"].done():
         return {"ok": True, "message": "Sender already running"}
@@ -1544,7 +1685,7 @@ async def action_stop_sender() -> dict:
     return {"ok": True, "message": "Sender stopped"}
 
 
-# ==================== v19.8 VERIFIED-DELIVERY + ANTI-JAM WORKER ====================
+# ==================== v20.0 VERIFIED-DELIVERY + ANTI-JAM WORKER ====================
 async def cdp_web_sender_worker() -> None:
     last_emoji = None
     burst_count = 0
@@ -1998,11 +2139,52 @@ async def cors_middleware(request: web.Request, handler):
     return resp
 
 
+
+def _mark_ota_boot_healthy() -> None:
+    try:
+        OTA_BOOT_GUARD_FILE.write_text(
+            json.dumps({"failures": 0, "healthy": True, "ts": int(time.time())}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _get_ota_status_meta() -> dict:
+    cur_path = os.path.abspath(__file__)
+    ota_active = os.path.abspath(str(OTA_SCRIPT_FILE)) == cur_path
+    sha = ""
+    size_bytes = 0
+    try:
+        raw = Path(cur_path).read_bytes()
+        size_bytes = len(raw)
+        sha = hashlib.sha256(raw).hexdigest()[:10]
+    except Exception:
+        pass
+    return {
+        "ota_active": ota_active,
+        "ota_has_backup": OTA_BACKUP_FILE.exists(),
+        "ota_sha": sha,
+        "ota_size_bytes": size_bytes,
+        "running_file": os.path.basename(cur_path),
+    }
+
+
+async def _schedule_clean_ota_exec(target_script: str) -> None:
+    await asyncio.sleep(0.6)
+    RUNTIME["ota_restart_requested"] = True
+    RUNTIME["ota_target_script"] = target_script
+    ev = RUNTIME.get("stop_event")
+    if ev is not None:
+        ev.set()
+
+
 async def build_status_dict() -> dict:
     live_tab = await get_live_browser_url()
+    ota_meta = _get_ota_status_meta()
     return {
         "ok": True,
-        "version": "19.8",
+        "version": "20.0",
         "node_name": NODE_NAME,
         "running": bool(NODE_STATE["running"]),
         "browser_active": bool(BROWSER_STATE["active"]),
@@ -2011,6 +2193,11 @@ async def build_status_dict() -> dict:
         "gc_link": NODE_STATE["gc_link"],
         "target": NODE_STATE["target"],
         "message_pack": NODE_STATE["message_pack"],
+        "custom_filename": NODE_STATE.get("custom_filename", ""),
+        "custom_count": len(NODE_STATE.get("custom_messages") or []),
+        "ota_active": ota_meta["ota_active"],
+        "ota_has_backup": ota_meta["ota_has_backup"],
+        "ota_sha": ota_meta["ota_sha"],
         "spam_mode": NODE_STATE["spam_mode"],
         "speed_profile": NODE_STATE["speed_profile"],
         "reload_every": int(NODE_STATE["reload_every"]),
@@ -2034,7 +2221,7 @@ async def build_status_dict() -> dict:
 
 async def web_home(request: web.Request) -> web.Response:
     if "application/json" in request.headers.get("Accept", ""):
-        return web.json_response({"ok": True, "version": "19.8", "node_name": NODE_NAME})
+        return web.json_response({"ok": True, "version": "20.0", "node_name": NODE_NAME})
 
     if BROWSER_STATE["booting"]:
         chrome_lbl = "BOOTING..."
@@ -2054,7 +2241,7 @@ async def web_home(request: web.Request) -> web.Response:
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>{html.escape(NODE_NAME)} — v19.8</title>
+<title>{html.escape(NODE_NAME)} — v20.0</title>
 <style>
   body{{margin:0;background:#08080c;color:#f3f4f8;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}}
   .card{{max-width:420px;width:100%;background:#111118;border:1px solid #262636;border-radius:16px;padding:22px;text-align:center}}
@@ -2071,7 +2258,7 @@ async def web_home(request: web.Request) -> web.Response:
 <body>
   <div class="card">
     <h1>{html.escape(NODE_NAME)}</h1>
-    <div class="sub">v19.8 Verified-Delivery Engine — Online</div>
+    <div class="sub">v20.0 Verified-Delivery Engine — Online</div>
     <div class="grid">
       <div class="box"><span>Chrome</span><b style="color:{chrome_color}">{chrome_lbl}</b></div>
       <div class="box"><span>Sender</span><b>{engine_lbl}</b></div>
@@ -2092,7 +2279,7 @@ async def api_health(request: web.Request) -> web.Response:
     return web.json_response(
         {
             "ok": True,
-            "version": "19.8",
+            "version": "20.0",
             "node_name": NODE_NAME,
             "browser_active": bool(BROWSER_STATE["active"]),
             "browser_booting": bool(BROWSER_STATE["booting"]),
@@ -2131,7 +2318,13 @@ async def api_config(request: web.Request) -> web.Response:
             NODE_STATE["gc_link"] = val
         else:
             return web.json_response({"ok": False, "error": "Invalid GC Link / Thread ID"}, status=400)
-    if "message_pack" in body and body["message_pack"] in MESSAGE_PACKS:
+    if "custom_messages" in body and isinstance(body["custom_messages"], list):
+        cleaned_msgs = [str(m).strip() for m in body["custom_messages"] if str(m).strip()][:2000]
+        fname = str(body.get("custom_filename") or NODE_STATE.get("custom_filename") or "uploaded.txt")[:120]
+        NODE_STATE["custom_messages"] = cleaned_msgs
+        NODE_STATE["custom_filename"] = fname if cleaned_msgs else ""
+        save_custom_messages_to_disk(NODE_STATE["custom_filename"], cleaned_msgs)
+    if "message_pack" in body and (body["message_pack"] in MESSAGE_PACKS or body["message_pack"] == "Custom File"):
         NODE_STATE["message_pack"] = body["message_pack"]
         NODE_STATE["step_counter"] = 0
     if "spam_mode" in body and body["spam_mode"] in SPAM_MODES:
@@ -2231,6 +2424,217 @@ async def api_screenshot(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": repr(exc)[:200]}, status=500)
 
 
+
+
+async def api_custom_messages_get(request: web.Request) -> web.Response:
+    if not _check_api_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+    msgs = NODE_STATE.get("custom_messages") or []
+    return web.json_response(
+        {
+            "ok": True,
+            "filename": NODE_STATE.get("custom_filename", ""),
+            "count": len(msgs),
+            "preview": msgs[:5],
+            "messages": msgs,
+        }
+    )
+
+
+async def api_upload_messages(request: web.Request) -> web.Response:
+    if not _check_api_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+    filename = "uploaded.txt"
+    messages: list[str] = []
+    activate_pack = False
+
+    ct = request.headers.get("Content-Type", "").lower()
+    try:
+        if "multipart/form-data" in ct:
+            reader = await request.multipart()
+            split_mode = "lines"
+            raw_text = ""
+            async for field in reader:
+                if field.name == "file":
+                    filename = field.filename or "uploaded.txt"
+                    raw_bytes = await field.read(decode=False)
+                    raw_text = raw_bytes.decode("utf-8", errors="ignore")
+                elif field.name == "split_mode":
+                    split_mode = (await field.text()).strip() or "lines"
+                elif field.name == "activate":
+                    activate_pack = (await field.text()).strip().lower() in ("1", "true", "yes")
+            messages = _parse_uploaded_messages(raw_text, split_mode)
+        else:
+            body = await request.json()
+            filename = str(body.get("filename") or "uploaded.txt")[:120]
+            activate_pack = bool(body.get("activate", False))
+            if isinstance(body.get("messages"), list):
+                messages = [str(m).strip() for m in body["messages"] if str(m).strip()][:2000]
+            elif isinstance(body.get("content"), str):
+                split_mode = str(body.get("split_mode") or "lines")
+                messages = _parse_uploaded_messages(body["content"], split_mode)
+            elif body.get("clear"):
+                messages = []
+                filename = ""
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"Upload failed: {repr(exc)[:120]}"}, status=400)
+
+    NODE_STATE["custom_messages"] = messages
+    NODE_STATE["custom_filename"] = filename if messages else ""
+    if activate_pack and messages:
+        NODE_STATE["message_pack"] = "Custom File"
+        NODE_STATE["step_counter"] = 0
+    elif not messages and NODE_STATE["message_pack"] == "Custom File":
+        NODE_STATE["message_pack"] = "Attack"
+
+    save_custom_messages_to_disk(NODE_STATE["custom_filename"], messages)
+    save_state_to_disk()
+
+    status = await build_status_dict()
+    status["uploaded_count"] = len(messages)
+    status["uploaded_filename"] = NODE_STATE["custom_filename"]
+    return web.json_response(status)
+
+
+
+
+# ==================== OTA LIVE SCRIPT UPDATER (NO GITHUB REQUIRED) ====================
+async def api_ota_info(request: web.Request) -> web.Response:
+    if not _check_api_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+    meta = _get_ota_status_meta()
+    return web.json_response({"ok": True, "version": "20.0", "node_name": NODE_NAME, **meta})
+
+
+async def api_ota_update(request: web.Request) -> web.Response:
+    if not _check_api_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+    code = ""
+    filename = "main.py"
+    force = False
+    ct = request.headers.get("Content-Type", "").lower()
+
+    try:
+        if "multipart/form-data" in ct:
+            reader = await request.multipart()
+            async for field in reader:
+                if field.name == "file":
+                    filename = field.filename or "main.py"
+                    raw_bytes = await field.read(decode=False)
+                    code = raw_bytes.decode("utf-8")
+                elif field.name == "force":
+                    force = (await field.text()).strip().lower() in ("1", "true", "yes")
+        else:
+            body = await request.json()
+            code = str(body.get("code") or "")
+            filename = str(body.get("filename") or "main.py")[:120]
+            force = bool(body.get("force", False))
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"Failed to read upload: {repr(exc)[:140]}"}, status=400)
+
+    if not code or len(code.strip()) < 200:
+        return web.json_response({"ok": False, "error": "Uploaded script is empty or too short."}, status=400)
+
+    # 1. Strict Python syntax verification before touching disk
+    try:
+        ast.parse(code)
+        compile(code, "ota_main.py", "exec")
+    except SyntaxError as exc:
+        return web.json_response(
+            {"ok": False, "error": f"Python SyntaxError at line {exc.lineno}: {exc.msg}"},
+            status=400,
+        )
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"Invalid Python file: {repr(exc)[:140]}"}, status=400)
+
+    # 2. Anti-lockout check: ensure the new script keeps the web server & OTA endpoint (unless force=True)
+    if not force:
+        if "start_web_server" not in code or "api_ota_update" not in code:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "Safety block: this file does not contain the OTA updater (api_ota_update). Enable Force Override if intentional.",
+                },
+                status=400,
+            )
+
+    # 3. Backup current running OTA script & write new script atomically to persistent /data volume
+    try:
+        if OTA_SCRIPT_FILE.exists():
+            shutil.copy2(OTA_SCRIPT_FILE, OTA_BACKUP_FILE)
+        else:
+            base_path = Path(os.environ.get("ISHAXANN_BASE_SCRIPT") or os.path.abspath(__file__))
+            if base_path.exists():
+                shutil.copy2(base_path, OTA_BACKUP_FILE)
+
+        tmp_file = OTA_SCRIPT_FILE.with_suffix(".py.tmp")
+        tmp_file.write_text(code, encoding="utf-8")
+        tmp_file.replace(OTA_SCRIPT_FILE)
+        OTA_BOOT_GUARD_FILE.write_text(
+            json.dumps({"failures": 0, "ts": int(time.time())}),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"Disk write failed: {repr(exc)[:140]}"}, status=500)
+
+    short_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()[:10]
+    logger.info("[OTA] Saved %s (%s bytes, sha=%s). Scheduling clean restart...", filename, len(code), short_sha)
+    asyncio.create_task(_schedule_clean_ota_exec(str(OTA_SCRIPT_FILE)))
+
+    return web.json_response(
+        {
+            "ok": True,
+            "restarting": True,
+            "filename": filename,
+            "bytes": len(code),
+            "sha": short_sha,
+            "message": f"Saved {filename} ({short_sha}). Node restarting in 1s...",
+        }
+    )
+
+
+async def api_ota_rollback(request: web.Request) -> web.Response:
+    if not _check_api_auth(request):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+    base_script = os.environ.get("ISHAXANN_BASE_SCRIPT") or os.path.abspath(__file__)
+    target = base_script
+    mode = "base"
+
+    try:
+        if OTA_BACKUP_FILE.exists():
+            shutil.copy2(OTA_BACKUP_FILE, OTA_SCRIPT_FILE)
+            OTA_BACKUP_FILE.unlink(missing_ok=True)
+            target = str(OTA_SCRIPT_FILE)
+            mode = "backup"
+        elif OTA_SCRIPT_FILE.exists():
+            OTA_SCRIPT_FILE.unlink(missing_ok=True)
+            target = base_script
+            mode = "base"
+        else:
+            return web.json_response({"ok": False, "error": "Already running original base main.py (no OTA backup)."}, status=400)
+
+        OTA_BOOT_GUARD_FILE.write_text(
+            json.dumps({"failures": 0, "ts": int(time.time())}),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": f"Rollback failed: {repr(exc)[:140]}"}, status=500)
+
+    logger.info("[OTA] Rolling back to %s (%s). Scheduling clean restart...", mode, target)
+    asyncio.create_task(_schedule_clean_ota_exec(target))
+    return web.json_response(
+        {
+            "ok": True,
+            "restarting": True,
+            "mode": mode,
+            "message": f"Rolled back to {mode} script. Restarting node...",
+        }
+    )
+
+
 # ==================== CLOUD VAULT STORAGE (/data/fleet_vault.json) ====================
 def _load_vault_db() -> dict:
     if not VAULT_FILE.exists():
@@ -2270,6 +2674,7 @@ async def api_vault_get(request: web.Request) -> web.Response:
             "nodes": entry.get("nodes", []),
             "saved_links": entry.get("saved_links", []),
             "global_cfg": entry.get("global_cfg", {}),
+            "custom_file": entry.get("custom_file", {}),
             "updated_at": entry.get("updated_at", 0),
         }
     )
@@ -2290,6 +2695,7 @@ async def api_vault_post(request: web.Request) -> web.Response:
     nodes = body.get("nodes", prev.get("nodes", []))
     saved_links = body.get("saved_links", prev.get("saved_links", []))
     global_cfg = body.get("global_cfg", prev.get("global_cfg", {}))
+    custom_file = body.get("custom_file", prev.get("custom_file", {}))
 
     if not isinstance(nodes, list):
         nodes = []
@@ -2297,12 +2703,15 @@ async def api_vault_post(request: web.Request) -> web.Response:
         saved_links = []
     if not isinstance(global_cfg, dict):
         global_cfg = {}
+    if not isinstance(custom_file, dict):
+        custom_file = {}
 
     now_ts = int(time.time())
     db[uid] = {
         "nodes": nodes[:50],
-        "saved_links": saved_links[:100],
+        "saved_links": saved_links[:150],
         "global_cfg": global_cfg,
+        "custom_file": custom_file,
         "updated_at": now_ts,
     }
     _save_vault_db(db)
@@ -2331,9 +2740,9 @@ async def proxy_novnc(request: web.Request) -> web.StreamResponse:
     if is_vnc_entry and (want_wake or not BROWSER_STATE["active"]):
         if not BROWSER_STATE["active"] and not BROWSER_STATE["booting"]:
             asyncio.create_task(action_start_rdp(notify_tg=False, with_vnc=True))
-            return _booting_html("Starting Chrome & VNC...", "Chrome + noVNC start ho raha hai. 3 second mein khud open ho jayega.", 3)
+            return _booting_html("Starting Chrome & VNC...", "Chrome and noVNC are starting up. This page will open automatically in 3 seconds.", 3)
         if BROWSER_STATE["booting"]:
-            return _booting_html("Booting Chrome & VNC...", "Chrome ready ho raha hai... 2 second mein auto-refresh hoga.", 2)
+            return _booting_html("Booting Chrome & VNC...", "Chrome is getting ready. Auto-refreshing in 2 seconds...", 2)
         if BROWSER_STATE["active"] and not BROWSER_STATE["vnc_active"] and want_wake:
             await action_set_vnc(True, manual=True)
 
@@ -2343,14 +2752,14 @@ async def proxy_novnc(request: web.Request) -> web.StreamResponse:
     if not BROWSER_STATE["active"] or not BROWSER_STATE["vnc_active"]:
         return _booting_html(
             "VNC is Sleeping (Low-RAM Mode)",
-            "Chrome background mein full speed se chal raha hai. Neeche button dabao ya Netlify Dashboard se Wake VNC karo.",
+            "Chrome is running in the background at full speed. Click the button below or use Wake VNC from the Netlify Dashboard.",
             0,
         )
 
     if not _is_tcp_open("127.0.0.1", NOVNC_INTERNAL_PORT, 0.25):
         await action_set_vnc(True, manual=True)
         if not _is_tcp_open("127.0.0.1", NOVNC_INTERNAL_PORT, 0.4):
-            return _booting_html("Restarting noVNC...", "Internal noVNC restart ho raha hai. 2 second mein khul jayega.", 2)
+            return _booting_html("Restarting noVNC...", "Restarting internal noVNC service. It will open automatically in 2 seconds.", 2)
 
     if request.headers.get("Upgrade", "").lower() == "websocket":
         req_protos = [p.strip() for p in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if p.strip()]
@@ -2424,7 +2833,7 @@ async def proxy_novnc(request: web.Request) -> web.StreamResponse:
 
 
 async def start_web_server() -> web.AppRunner:
-    app = web.Application(middlewares=[cors_middleware])
+    app = web.Application(middlewares=[cors_middleware], client_max_size=8 * 1024 * 1024)
     app.router.add_get("/", web_home)
     app.router.add_get("/api/health", api_health)
     app.router.add_get("/api/status", api_status)
@@ -2433,6 +2842,11 @@ async def start_web_server() -> web.AppRunner:
     app.router.add_get("/api/screenshot", api_screenshot)
     app.router.add_get("/api/vault", api_vault_get)
     app.router.add_post("/api/vault", api_vault_post)
+    app.router.add_get("/api/custom_messages", api_custom_messages_get)
+    app.router.add_post("/api/upload_messages", api_upload_messages)
+    app.router.add_get("/api/ota_info", api_ota_info)
+    app.router.add_post("/api/ota_update", api_ota_update)
+    app.router.add_post("/api/ota_rollback", api_ota_rollback)
     app.router.add_route("*", "/{tail:.*}", proxy_novnc)
 
     runner = web.AppRunner(app)
@@ -2532,7 +2946,7 @@ if HAS_TELEGRAM:
             stats += f"\n<b>Note:</b> <code>{html.escape(str(NODE_STATE['last_error']))}</code>"
 
         return (
-            f"<b>Ishaxann Node Panel (v19.8 — {html.escape(NODE_NAME)})</b>\n\n"
+            f"<b>Ishaxann Node Panel (v20.0 — {html.escape(NODE_NAME)})</b>\n\n"
             f"<b>Engine:</b> <code>{status_text}</code> | <b>Browser:</b> <code>{browser_text}</code>\n"
             f"<b>Pack:</b> <code>{html.escape(NODE_STATE['message_pack'])}</code> | "
             f"<b>Mode:</b> <code>{html.escape(NODE_STATE['spam_mode'])}</code>\n"
@@ -2729,8 +3143,8 @@ async def _boot_background_services() -> None:
         logger.info("[AUTO] Booting Ultra-Light Chrome + VNC in background...")
         await action_start_rdp(notify_tg=False, with_vnc=True)
         await wait_for_cdp_ready(20.0)
-    if NODE_STATE.get("running") and NODE_STATE.get("target") != "Not Set":
-        logger.info("[AUTO] Resuming v19.8 Verified-Delivery CDP Sender...")
+    if NODE_STATE.get("running") and (NODE_STATE.get("target") != "Not Set" or (NODE_STATE.get("message_pack") == "Custom File" and NODE_STATE.get("custom_messages"))):
+        logger.info("[AUTO] Resuming v20.0 Verified-Delivery CDP Sender...")
         NODE_STATE["start_ts"] = time.monotonic()
         RUNTIME["worker_task"] = asyncio.create_task(cdp_web_sender_worker())
 
@@ -2759,6 +3173,7 @@ async def run_node() -> None:
 
     # 1. Start Web Server FIRST on hardcoded PORT 8080
     web_runner = await start_web_server()
+    _mark_ota_boot_healthy()
 
     # 2. Clean stale browser processes safely & boot Chrome/Telegram in background
     loop = asyncio.get_running_loop()
@@ -2771,6 +3186,7 @@ async def run_node() -> None:
     ]
 
     stop_event = asyncio.Event()
+    RUNTIME["stop_event"] = stop_event
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             loop.add_signal_handler(sig, stop_event.set)
@@ -2806,8 +3222,14 @@ async def run_node() -> None:
 
 
 def main() -> None:
-    logger.info("Starting v19.8 Verified-Delivery Engine (%s) on PORT=%s...", NODE_NAME, PORT)
+    logger.info("Starting v20.0 OTA + Multi-GC Engine (%s) on PORT=%s...", NODE_NAME, PORT)
     asyncio.run(run_node())
+    if RUNTIME.get("ota_restart_requested"):
+        target = RUNTIME.get("ota_target_script") or (
+            str(OTA_SCRIPT_FILE) if OTA_SCRIPT_FILE.exists() else os.path.abspath(__file__)
+        )
+        logger.info("[OTA] Exec-restarting into %s...", target)
+        os.execv(sys.executable, [sys.executable, target])
 
 
 if __name__ == "__main__":
